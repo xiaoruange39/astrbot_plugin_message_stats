@@ -23,10 +23,10 @@ from .utils.image_generator import ImageGenerator, ImageGenerationError
 from .utils.member_cache_manager import MemberCacheManager
 from .utils.event_snapshot import extract_group_message_snapshot
 from .utils.qq_official_helper import (
-    cache_official_author_nick,
+    cache_official_author_profile,
     is_official_platform,
+    official_author_profile,
     official_avatar_url,
-    resolve_official_nickname,
 )
 from .utils.web_panel_mixin import WebPanelMixin
 from .utils.stats_mixin import StatsMixin
@@ -56,7 +56,7 @@ def _install_feature_methods(*feature_classes):
     return decorator
 
 
-@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.2.6")
+@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.2.7")
 @_install_feature_methods(WebPanelMixin, StatsMixin, RankingMixin, HelpMixin)
 class MessageStatsPlugin(Star):
     """群发言统计插件
@@ -611,19 +611,20 @@ class MessageStatsPlugin(Star):
         snapshot = extract_group_message_snapshot(event, user_id)
         nickname = snapshot.nickname
         avatar_url = snapshot.avatar_url
-        # QQ 官方 Bot：openid 无法用 qlogo 拼接头像，昵称也只在发言时携带，
-        # 参考 meme 插件通过 appid 拼头像、缓存 d.author.username 昵称。
+        fallback_avatar_url = None
         if is_official_platform(event):
-            cache_official_author_nick(event)
-            official_nick = resolve_official_nickname(event, user_id)
-            if official_nick:
-                nickname = official_nick
-            official_avatar = official_avatar_url(event, user_id)
-            if official_avatar:
-                avatar_url = official_avatar
+            official_nick, official_avatar = cache_official_author_profile(event, group_id, user_id)
+            nickname = official_nick or nickname
+            avatar_url = official_avatar or avatar_url
+            if not avatar_url:
+                fallback_avatar_url = official_avatar_url(event, user_id)
+
         group_name = await self._cache_group_name(event, group_id, snapshot.group_name)
-        await self._record_message_stats(group_id, user_id, nickname, group_name or snapshot.group_name, avatar_url, is_sticker=is_sticker)
-    
+        await self._record_message_stats(
+            group_id, user_id, nickname, group_name or snapshot.group_name, avatar_url,
+            is_sticker=is_sticker, fallback_avatar_url=fallback_avatar_url,
+        )
+
     # ========== 排行榜命令 ==========
 
     @filter.command("发言榜里程碑", alias={'发言里程碑'})
@@ -837,6 +838,17 @@ class MessageStatsPlugin(Star):
         async for result in self._yield_stop_command_event(event):
             yield result
 
+    async def _render_personal_stats_card(self, data: dict, render_mode: str) -> Optional[str]:
+        html_content = await self.image_generator.build_personal_stats_html(data)
+        if not html_content:
+            return None
+
+        render = self.image_generator.generate_personal_stats_image
+        width = self.image_generator.PERSONAL_STATS_WIDTH
+        if render_mode == 't2i':
+            return await self._render_html_via_t2i(html_content, width) or await render(html_content)
+        return await render(html_content) or await self._render_html_via_t2i(html_content, width)
+
     @filter.command("查看发言", alias={'查询发言', '我的发言'})
     async def show_personal_stats(self, event: AstrMessageEvent, target_user: str = ""):
         """显示个人发言统计，支持查询他人(带@或填ID)"""
@@ -924,14 +936,20 @@ class MessageStatsPlugin(Star):
                 target_uid,
                 local_nickname=target_user_data.nickname,
             )
-            group_name = await self._get_group_name(event, group_id)
-            group_info = GroupInfo(group_id=group_id, group_name=group_name)
-            
+            render_mode = self.plugin_config.render_mode
+            render_image = render_mode != 'text' and self.image_generator is not None
+
             avatar_url = ""
-            if self.image_generator:
-                # 预获取真实头像
-                await self.image_generator._prefetch_avatars([target_user_data], group_info)
-                avatar_url = self.image_generator._get_avatar_url(target_user_data, nickname, group_info)
+            if render_image:
+                group_name = await self._get_group_name(event, group_id)
+                group_info = GroupInfo(group_id=group_id, group_name=group_name)
+                if is_official_platform(event):
+                    author_id, _, author_avatar = official_author_profile(event)
+                    if author_id == target_uid:
+                        avatar_url = author_avatar
+                if not avatar_url:
+                    await self.image_generator._prefetch_avatars([target_user_data], group_info)
+                    avatar_url = self.image_generator._get_avatar_url(target_user_data, nickname, group_info)
                 
             data = {
                 'nickname': nickname,
@@ -950,8 +968,8 @@ class MessageStatsPlugin(Star):
                 'percentage': f"{percentage:.1f}",
             }
             
-            if self.plugin_config.if_send_pic and self.image_generator:
-                img_path = await self.image_generator.generate_personal_stats_image(data, group_info)
+            if render_image:
+                img_path = await self._render_personal_stats_card(data, render_mode)
                 if img_path:
                     image_result = event.image_result(img_path)
                     try:
@@ -964,7 +982,8 @@ class MessageStatsPlugin(Star):
                         else:
                             yield image_result
                     finally:
-                        self._schedule_file_cleanup(img_path)
+                        if os.path.isfile(img_path):
+                            self._schedule_file_cleanup(img_path)
                     async for result in self._yield_stop_command_event(event):
                         yield result
                     return

@@ -15,7 +15,7 @@ from .exception_handlers import (
 )
 from .models import GroupInfo, UserData
 from .platform_helper import PlatformHelper
-from .qq_official_helper import fetch_official_group_name
+from .qq_official_helper import fetch_official_group_name, is_official_platform, resolve_official_nickname
 from .validators import Validators
 from .group_id_utils import extract_numeric_group_id, is_placeholder_group_name, normalize_group_id
 
@@ -300,7 +300,11 @@ class StatsMixin:
         except Exception:
             return False
 
-    async def _record_message_stats(self, group_id: str, user_id: str, nickname: str, group_name: Optional[str] = None, avatar_url: Optional[str] = None, is_sticker: bool = False):
+    async def _record_message_stats(
+        self, group_id: str, user_id: str, nickname: str,
+        group_name: Optional[str] = None, avatar_url: Optional[str] = None,
+        is_sticker: bool = False, *, fallback_avatar_url: Optional[str] = None,
+    ):
         """记录消息统计
 
         内部方法,用于记录群成员的消息统计数据.会自动验证输入参数并更新数据.
@@ -339,7 +343,10 @@ class StatsMixin:
             group_id, user_id, nickname = validated_data
 
             # 步骤3: 处理消息统计和记录
-            await self._process_message_stats(group_id, user_id, nickname, group_name, avatar_url, is_sticker)
+            await self._process_message_stats(
+                group_id, user_id, nickname, group_name, avatar_url, is_sticker,
+                fallback_avatar_url=fallback_avatar_url,
+            )
 
         except Exception as e:
             self.logger.error(f"记录消息统计失败({type(e).__name__}): {e}", exc_info=True)
@@ -369,7 +376,11 @@ class StatsMixin:
 
         return group_id, user_id, nickname
 
-    async def _process_message_stats(self, group_id: str, user_id: str, nickname: str, group_name: Optional[str] = None, avatar_url: Optional[str] = None, is_sticker: bool = False):
+    async def _process_message_stats(
+        self, group_id: str, user_id: str, nickname: str,
+        group_name: Optional[str] = None, avatar_url: Optional[str] = None,
+        is_sticker: bool = False, *, fallback_avatar_url: Optional[str] = None,
+    ):
         """处理消息统计和记录
 
         执行实际的消息统计更新操作，并记录结果日志。
@@ -392,6 +403,7 @@ class StatsMixin:
             group_name=group_name,
             avatar_url=avatar_url,
             is_sticker=is_sticker,
+            fallback_avatar_url=fallback_avatar_url,
         )
 
         if success:
@@ -568,6 +580,11 @@ class StatsMixin:
         local_nickname: Optional[str] = None,
     ) -> str:
         """获取用户的群昵称（委托给 MemberCacheManager）"""
+        if is_official_platform(event):
+            nickname = resolve_official_nickname(event, str(group_id), str(user_id))
+            if nickname:
+                return nickname
+
         allow_event_sender_fallback = False
         try:
             sender_id = event.get_sender_id() if event is not None else None

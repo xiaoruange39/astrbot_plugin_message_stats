@@ -726,34 +726,32 @@ class RankingMixin:
             html_content = await self.image_generator._generate_html(
                 users_for_image, group_info, title, current_user_id, llm_token_usage, titles_map
             )
-            target_width = self._get_t2i_target_width(html_content)
-            t2i_html = self._prepare_t2i_html(html_content, target_width)
-
-            for options in self._t2i_render_options():
-                try:
-                    render_result = await self.html_render(
-                        t2i_html,
-                        {},
-                        return_url=False,
-                        options=options,
-                    )
-                    image_path = self._store_t2i_render_result(
-                        render_result,
-                        target_width,
-                    )
-                    if image_path:
-                        return image_path
-                    self.logger.warning(
-                        f"t2i 返回了无效图片，尝试下一渲染策略: {options}"
-                    )
-                except Exception as e:
-                    self.logger.warning(
-                        f"t2i 渲染策略失败: {type(e).__name__}: {e}"
-                    )
-            return None
+            if not html_content:
+                return None
+            return await self._render_html_via_t2i(
+                html_content, self._get_t2i_target_width(html_content)
+            )
         except Exception as e:
             self.logger.warning(f"t2i 渲染失败: {e}")
             return None
+
+    async def _render_html_via_t2i(self, html_content: str, target_width: int) -> Optional[str]:
+        t2i_html = self._prepare_t2i_html(html_content, target_width)
+        for options in self._t2i_render_options():
+            try:
+                render_result = await self.html_render(
+                    "{{ content | safe }}",
+                    {"content": t2i_html},
+                    return_url=False,
+                    options=options,
+                )
+                image_path = self._store_t2i_render_result(render_result, target_width)
+                if image_path:
+                    return image_path
+                self.logger.warning(f"t2i 返回了无效图片，尝试下一渲染策略: {options}")
+            except Exception as e:
+                self.logger.warning(f"t2i 渲染策略失败: {type(e).__name__}: {e}")
+        return None
 
     @staticmethod
     def _t2i_render_options() -> List[Dict[str, Any]]:

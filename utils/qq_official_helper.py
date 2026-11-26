@@ -5,10 +5,9 @@
 
 官方机器人与 OneBot(QQ 号) 的差异：
 - 用户标识是 32 位 openid，而非数字 QQ 号，无法用 q*.qlogo.cn/g?nk= 拼接头像；
-  头像需通过 https://q.qlogo.cn/qqapp/{appid}/{openid}/0 获取（依赖 bot 的 appid）。
-- 没有 get_group_member_info / get_group_member_list 之类的接口可按 openid
-  反查昵称；成员昵称只在其发言时携带于 d.author.username。因此这里在成员发言
-  时缓存 openid -> 昵称，供后续引用复用。
+  优先读取消息中的头像，旧事件可通过 https://q.qlogo.cn/qqapp/{appid}/{openid}/0 获取头像。
+- 群消息的 author.member_nickname 是群内昵称，兼容旧事件的 author.username；
+  按群缓存最新昵称，供后续查询复用。
 - 群消息负载只带 group_openid，不带群名，事件对象里翻不到；群名要反查官方
   OpenAPI /v2/groups/{group_openid}/info（参考 astrbot_plugin_qqadmin_official）。
 """
@@ -25,7 +24,7 @@ from .group_id_utils import is_official_qq_openid
 QQ_OFFICIAL_AVATAR_URL_TEMPLATE = "https://q.qlogo.cn/qqapp/{appid}/{user_id}/0"
 OFFICIAL_PLATFORMS = {"qq_official", "qq_official_webhook"}
 
-# openid -> 昵称 缓存（成员发言时填充，供 @ 引用等场景复用）
+# (群 ID, openid) -> 昵称，避免同一用户的群昵称串到别的群
 _OFFICIAL_NICK_CACHE: dict = {}
 _OFFICIAL_NICK_CACHE_MAX = 2000
 
@@ -79,7 +78,7 @@ def official_bot_appid(event: AstrMessageEvent) -> str:
 
 
 def official_avatar_url(event: AstrMessageEvent, user_id: str) -> str:
-    """为官方机器人成员 openid 构建头像 URL；appid 不可用时返回空串。"""
+    """旧群事件没有头像时，通过 appid 和 openid 构建头像 URL。"""
     user_id = str(user_id or "").strip()
     if not user_id:
         return ""
@@ -92,161 +91,110 @@ def official_avatar_url(event: AstrMessageEvent, user_id: str) -> str:
     )
 
 
-def _raw_event_dict(event: AstrMessageEvent) -> dict:
-    """定位事件中的原始平台负载字典。"""
-    message_obj = getattr(event, "message_obj", None)
-    for value in (
-        getattr(message_obj, "raw_message", None),
-        getattr(message_obj, "raw_event", None),
-        getattr(event, "raw_message", None),
-        getattr(event, "raw_event", None),
-    ):
-        if isinstance(value, dict):
+def _payload_value(source: object, key: str):
+    if isinstance(source, dict):
+        return source.get(key)
+    return getattr(source, key, None)
+
+
+def _payload_text(source: object, *keys: str) -> str:
+    for key in keys:
+        value = str(_payload_value(source, key) or "").strip()
+        if value:
             return value
-    return {}
+    return ""
 
 
-def _official_author_payload(event: AstrMessageEvent) -> object:
-    """定位事件上的 QQ 官方消息 author 对象/字典。"""
-    message_obj = getattr(event, "message_obj", None)
-    for raw in (
-        getattr(message_obj, "raw_message", None),
-        getattr(message_obj, "raw_event", None),
-        getattr(event, "raw_message", None),
-    ):
-        if raw is None:
+def _official_message_payloads(event: AstrMessageEvent):
+    """遍历 QQ 消息对象、保留的原始数据及 Webhook 的 d 负载。"""
+    for container in (getattr(event, "message_obj", None), event):
+        for key in ("raw_message", "raw_event"):
+            raw = _payload_value(container, key)
+            if raw is None:
+                continue
+            yield raw
+            data = _payload_value(raw, "raw_data")
+            if isinstance(data, dict):
+                yield data
+            data = _payload_value(raw, "d")
+            if isinstance(data, dict):
+                yield data
+
+
+def official_author_profile(event: AstrMessageEvent) -> tuple[str, str, str]:
+    """提取当前作者的 (openid, 群昵称, 头像)，兼容 SDK 对象和原始字典。"""
+    user_id = ""
+    member_nickname = ""
+    username = ""
+    avatar = ""
+    for message in _official_message_payloads(event):
+        author = _payload_value(message, "author")
+        author_id = _payload_text(author, "member_openid", "user_openid", "id")
+        if not author_id or (user_id and user_id != author_id):
             continue
-        author = getattr(raw, "author", None)
-        if author is not None:
-            return author
-        if isinstance(raw, dict):
-            data = raw.get("d") if isinstance(raw.get("d"), dict) else raw
-            if isinstance(data, dict) and isinstance(data.get("author"), dict):
-                return data["author"]
-    return None
+        user_id = author_id
+        member_nickname = member_nickname or _payload_text(author, "member_nickname")
+        username = username or _payload_text(author, "username")
+        if not avatar:
+            url = _payload_text(author, "avatar", "avatar_url")
+            if url.startswith("//"):
+                url = f"https:{url}"
+            if url.startswith("https://"):
+                avatar = url
+        if member_nickname and avatar:
+            break
+    return user_id, member_nickname or username, avatar
 
 
-def official_author_fields(event: AstrMessageEvent) -> tuple:
-    """提取当前官方消息作者的 (openid, username)；两值均可能为空。"""
-    author = _official_author_payload(event)
-    if author is None:
-        return "", ""
-    if isinstance(author, dict):
-        user_id = str(
-            author.get("member_openid")
-            or author.get("user_openid")
-            or author.get("id")
-            or ""
-        ).strip()
-        name = str(author.get("username") or "").strip()
-        return user_id, name
-    user_id = str(
-        getattr(author, "member_openid", "")
-        or getattr(author, "user_openid", "")
-        or getattr(author, "id", "")
-        or ""
-    ).strip()
-    name = str(getattr(author, "username", "") or "").strip()
-    return user_id, name
-
-
-def _official_mention_payload(event: AstrMessageEvent) -> list:
-    """定位官方消息 mentions 列表（频道/群 @ 负载携带 openid + username）。"""
-    message_obj = getattr(event, "message_obj", None)
-    for raw in (
-        getattr(message_obj, "raw_message", None),
-        getattr(message_obj, "raw_event", None),
-        getattr(event, "raw_message", None),
-    ):
-        if raw is None:
-            continue
-        mentions = getattr(raw, "mentions", None)
+def _official_mention_fields(event: AstrMessageEvent):
+    for message in _official_message_payloads(event):
+        mentions = _payload_value(message, "mentions")
         if isinstance(mentions, list) and mentions:
-            return mentions
-        if isinstance(raw, dict):
-            data = raw.get("d") if isinstance(raw.get("d"), dict) else raw
-            if isinstance(data, dict) and isinstance(data.get("mentions"), list):
-                return data["mentions"]
-    return []
+            for entry in mentions:
+                yield (
+                    _payload_text(entry, "member_openid", "user_openid", "openid", "id"),
+                    _payload_text(entry, "member_nickname", "username", "nick"),
+                )
+            return
 
 
-def official_mention_fields(event: AstrMessageEvent) -> list:
-    """从官方 mentions 负载提取 (openid, username) 列表；可能为空。"""
-    results = []
-    for entry in _official_mention_payload(event):
-        if isinstance(entry, dict):
-            user_id = str(
-                entry.get("member_openid")
-                or entry.get("user_openid")
-                or entry.get("openid")
-                or entry.get("id")
-                or ""
-            ).strip()
-            name = str(entry.get("username") or entry.get("nick") or "").strip()
-        else:
-            user_id = str(
-                getattr(entry, "member_openid", "")
-                or getattr(entry, "user_openid", "")
-                or getattr(entry, "openid", "")
-                or getattr(entry, "id", "")
-                or ""
-            ).strip()
-            name = str(
-                getattr(entry, "username", "") or getattr(entry, "nick", "") or ""
-            ).strip()
-        if user_id or name:
-            results.append((user_id, name))
-    return results
-
-
-def _remember_official_nick(user_id: str, name: str) -> None:
-    """缓存官方成员 openid -> 昵称（FIFO 淘汰，限制容量）。"""
-    user_id = str(user_id or "").strip()
-    name = str(name or "").strip()
+def _remember_official_nick(group_id: str, user_id: str, name: str) -> None:
     if not user_id or not name or user_id == name:
         return
-    if user_id in _OFFICIAL_NICK_CACHE:
-        _OFFICIAL_NICK_CACHE.pop(user_id, None)
+    key = (group_id, user_id)
+    if key in _OFFICIAL_NICK_CACHE:
+        _OFFICIAL_NICK_CACHE.pop(key)
     elif len(_OFFICIAL_NICK_CACHE) >= _OFFICIAL_NICK_CACHE_MAX:
-        _OFFICIAL_NICK_CACHE.pop(next(iter(_OFFICIAL_NICK_CACHE)), None)
-    _OFFICIAL_NICK_CACHE[user_id] = name
+        _OFFICIAL_NICK_CACHE.pop(next(iter(_OFFICIAL_NICK_CACHE)))
+    _OFFICIAL_NICK_CACHE[key] = name
 
 
-def official_cached_nick(user_id: str) -> str:
-    """返回已缓存的官方成员昵称，未命中返回空串。"""
-    return _OFFICIAL_NICK_CACHE.get(str(user_id or "").strip(), "")
+def cache_official_author_profile(
+    event: AstrMessageEvent, group_id: str, user_id: str
+) -> tuple[str, str]:
+    """缓存当前群的昵称，返回发送者昵称和事件头像。"""
+    for mention_id, mention_name in _official_mention_fields(event):
+        if (group_id, mention_id) not in _OFFICIAL_NICK_CACHE:
+            _remember_official_nick(group_id, mention_id, mention_name)
+    author_id, author_name, avatar = official_author_profile(event)
+    if author_id == user_id:
+        _remember_official_nick(group_id, user_id, author_name)
+    return _OFFICIAL_NICK_CACHE.get((group_id, user_id), ""), avatar if author_id == user_id else ""
 
 
-def cache_official_author_nick(event: AstrMessageEvent) -> None:
-    """缓存当前官方消息作者及被 @ 成员的 openid -> 昵称。
-
-    官方机器人只在成员发言时于 d.author.username 暴露昵称，且无接口按
-    openid 反查昵称。发言/被 @ 时缓存，可供后续引用复用。
-    """
-    if not is_official_platform(event):
-        return
-    author_id, author_name = official_author_fields(event)
-    if author_id and author_name:
-        _remember_official_nick(author_id, author_name)
-    for mention_id, mention_name in official_mention_fields(event):
-        if mention_id and mention_name:
-            _remember_official_nick(mention_id, mention_name)
-
-
-def resolve_official_nickname(event: AstrMessageEvent, user_id: str) -> str:
-    """尽力解析官方成员昵称：当前作者 > 被 @ 成员 > 缓存。"""
-    user_id = str(user_id or "").strip()
-    if not user_id:
-        return ""
-    author_id, author_name = official_author_fields(event)
-    if author_id == user_id and author_name:
-        _remember_official_nick(user_id, author_name)
+def resolve_official_nickname(event: AstrMessageEvent, group_id: str, user_id: str) -> str:
+    """优先使用当前作者的昵称，随后读取当前群缓存或 @ 昵称。"""
+    author_id, author_name, _ = official_author_profile(event)
+    if author_id == user_id and author_name and author_name != user_id:
+        _remember_official_nick(group_id, user_id, author_name)
         return author_name
-    for mention_id, mention_name in official_mention_fields(event):
-        if mention_id == user_id and mention_name:
-            _remember_official_nick(user_id, mention_name)
+    cached_name = _OFFICIAL_NICK_CACHE.get((group_id, user_id), "")
+    if cached_name:
+        return cached_name
+    for mention_id, mention_name in _official_mention_fields(event):
+        if mention_id == user_id and mention_name and mention_name != user_id:
             return mention_name
-    return official_cached_nick(user_id)
+    return ""
 
 
 def _botpy_http(client: object) -> object:

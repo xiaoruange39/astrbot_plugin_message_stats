@@ -1,5 +1,15 @@
 # 更新日志
 
+## v2.2.7 (2026-11-26)
+
+### 🐛 Bug 修复
+
+- **查看发言**现在遵循 `render_mode`。选择 `t2i` 时优先使用 AstrBot 文转图，失败后尝试 Playwright。选择 `text` 或两种图片渲染均失败时，返回文字统计。[#63](https://github.com/xiaoruange39/astrbot_plugin_message_stats/issues/63)
+
+### 🔧 平台适配
+
+- **QQ 官方 Bot**（`qq_official` / `qq_official_webhook`）优先使用群消息作者的 `member_nickname` 和 `avatar`，并随发言统计保存。群昵称按群缓存，旧事件缺少头像时沿用已保存的头像。[QQ 开放平台更新日志](https://bot.qq.com/wiki/develop/api-v2/changelog.html#_20261116)
+
 ## v2.2.6 (2026-10-28)
 
 ### 🐛 Bug 修复

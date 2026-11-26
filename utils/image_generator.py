@@ -3,6 +3,8 @@
 负责将HTML模板转换为排行榜图片
 """
 
+from __future__ import annotations
+
 import asyncio
 import aiofiles
 from pathlib import Path
@@ -51,7 +53,7 @@ try:
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     PLAYWRIGHT_AVAILABLE = False
-    astrbot_logger.warning("Playwright未安装，图片生成功能将不可用")
+    astrbot_logger.warning("Playwright未安装，本地浏览器渲染不可用")
 
 from .models import UserData, GroupInfo, PluginConfig
 from .exception_handlers import safe_generation, safe_file_operation
@@ -527,16 +529,9 @@ class ImageGenerator:
         只初始化Jinja2模板环境，不启动浏览器。
         浏览器将在首次生成图片时按需启动（懒加载）。
         
-        Raises:
-            ImageGenerationError: 当Playwright未安装时抛出
-            
         Returns:
-            None: 无返回值
+            None: 无返回值，初始化结果通过日志输出
         """
-        if not PLAYWRIGHT_AVAILABLE:
-            self.logger.error("Playwright未安装，图片生成功能将不可用")
-            raise ImageGenerationError("Playwright未安装，无法生成图片")
-        
         try:
             self.logger.info("开始初始化图片生成器（轻量模式）...")
             
@@ -616,6 +611,9 @@ class ImageGenerator:
         然后增加活跃任务计数器。
         如果 Chromium 浏览器未安装，自动尝试安装后重试。
         """
+        if not PLAYWRIGHT_AVAILABLE:
+            raise ImageGenerationError("Playwright未安装，无法启动本地浏览器")
+
         async with self._browser_lock:
             self._active_tasks += 1
             if self.browser:
@@ -1033,75 +1031,47 @@ class ImageGenerator:
                 except Exception as e:
                     self.logger.warning(f"清理临时 PDF 文件失败: {e}")
 
+    PERSONAL_STATS_WIDTH = 480
+
     @safe_generation(default_return=None)
-    async def generate_personal_stats_image(self, data: dict, group_info: GroupInfo) -> str:
-        """生成个人资料卡片图片
-        
-        Args:
-            data: 用户数据字典
-            group_info: 群组信息
-            
-        Returns:
-            str: 生成的图片路径，失败时返回None
-        """
-        # 按需启动浏览器
+    async def build_personal_stats_html(self, data: dict) -> Optional[str]:
+        """构建个人发言统计卡片的 HTML。"""
+        theme = self._resolve_current_theme()
+        template_file = {
+            'cartoon_light': 'personal_stats_cartoon_light.html',
+            'cartoon_dark': 'personal_stats_cartoon_dark.html',
+        }.get(theme, 'personal_stats.html')
+        template_path = self._templates_dir / template_file
+        if not template_path.is_file():
+            self.logger.warning(f"个人卡片模板文件不存在: {template_path}")
+            return None
+        if not self.jinja_env:
+            self.logger.warning("Jinja2 不可用，无法渲染个人卡片模板")
+            return None
+
+        template_data = {
+            **data,
+            'is_dark': theme.endswith('_dark'),
+            'custom_font_css': self._get_custom_font_css(),
+            'current_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        async with aiofiles.open(template_path, 'r', encoding='utf-8') as f:
+            template_content = await f.read()
+        return self.jinja_env.from_string(template_content).render(data=template_data)
+
+    @safe_generation(default_return=None)
+    async def generate_personal_stats_image(self, html_content: str) -> Optional[str]:
+        """用本地浏览器渲染个人发言统计卡片。"""
         await self._ensure_browser()
-        
+
         page = None
         temp_path = None
         success = False
         try:
-            # 个人卡片使用 480 宽
+            width = self.PERSONAL_STATS_WIDTH
             page = await self.browser.new_page(device_scale_factor=2)
-            await page.set_viewport_size({"width": 480, "height": self.viewport_height})
-            
-            # 检测当前主题并选择对应模板
-            theme = getattr(self.config, 'theme', 'default')
-            auto_switch = getattr(self.config, 'auto_theme_switch', False)
-            if auto_switch:
-                theme = self._get_auto_theme(theme)
-            is_dark = theme.endswith('_dark')
-            
-            # 根据主题选择个人面板模板
-            personal_template_map = {
-                'default': 'personal_stats.html',
-                'cartoon_light': 'personal_stats_cartoon_light.html',
-                'cartoon_dark': 'personal_stats_cartoon_dark.html',
-                'liquid_glass': 'personal_stats.html',
-                'liquid_glass_dark': 'personal_stats.html',
-            }
-            template_file = personal_template_map.get(theme, 'personal_stats.html')
-            template_path = self._templates_dir / template_file
-            if not os.path.exists(template_path):
-                self.logger.warning(f"个人卡片模板文件不存在: {template_path}")
-                return None
-            data['is_dark'] = is_dark
-            data['custom_font_css'] = self._get_custom_font_css()
-            data['current_time'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            
-            # 异步读取模板文件（与里程碑模板渲染方式一致，避免 Jinja2 缺少 FileSystemLoader 的问题）
-            async with aiofiles.open(template_path, 'r', encoding='utf-8') as f:
-                template_content = await f.read()
-            if JINJA2_AVAILABLE and self.jinja_env:
-                template_obj = self.jinja_env.from_string(template_content)
-                html_content = template_obj.render(data=data)
-            else:
-                html_content = template_content
-                # 简易替换 Jinja2 占位符
-                import re
-                def replace_placeholder(m):
-                    key = m.group(1).strip()
-                    keys = key.split('.')
-                    val = data
-                    for k in keys:
-                        if isinstance(val, dict):
-                            val = val.get(k, "")
-                        else:
-                            val = ""
-                            break
-                    return str(val)
-                html_content = re.sub(r'\{\{[^}]+\}\}', replace_placeholder, html_content)
-            
+            await page.set_viewport_size({"width": width, "height": self.viewport_height})
+
             # 将HTML内容设置到页面
             await page.set_content(html_content, wait_until='networkidle')
             await self._apply_custom_font(page)
@@ -1109,7 +1079,7 @@ class ImageGenerator:
 
             # 动态调整高度以适应内容，但不小于最小高度
             height = await page.evaluate("() => document.getElementById('inspect-root') ? document.getElementById('inspect-root').offsetHeight : document.body.scrollHeight")
-            await page.set_viewport_size({"width": 480, "height": int(height)})
+            await page.set_viewport_size({"width": width, "height": int(height)})
             
             # 生成临时文件路径
             fd, temp_path = tempfile.mkstemp(suffix='.png', prefix='personal_stats_')
@@ -1134,6 +1104,7 @@ class ImageGenerator:
                     await page.close()
                 except Exception as e:
                     self.logger.debug(f"关闭页面失败: {e}")
+            await self._close_browser()
             if not success and temp_path and os.path.exists(temp_path):
                 try:
                     os.unlink(temp_path)

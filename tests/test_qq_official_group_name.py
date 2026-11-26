@@ -176,5 +176,67 @@ class OfficialGroupNameTests(unittest.TestCase):
         self.assertEqual(len(http.routes), 1)
 
 
+class OfficialMemberProfileTests(unittest.TestCase):
+    def setUp(self):
+        helper._OFFICIAL_NICK_CACHE.clear()
+
+    def test_sdk_group_nickname_and_avatar_take_priority(self):
+        event = _fake_event(None)
+        event.message_obj = SimpleNamespace(raw_message=SimpleNamespace(
+            author=SimpleNamespace(
+                member_openid="member",
+                username="Global name",
+                member_nickname=" Group nickname ",
+                avatar="https://example.com/avatar.png",
+            ),
+        ))
+
+        self.assertEqual(
+            helper.cache_official_author_profile(event, GROUP_OPENID, "member"),
+            ("Group nickname", "https://example.com/avatar.png"),
+        )
+
+    def test_webhook_payload_and_group_scoped_cache(self):
+        event = _fake_event(None, platform_name="qq_official_webhook")
+        event.raw_event = {"d": {"author": {
+            "member_openid": "member",
+            "member_nickname": "Webhook nickname",
+            "avatar": "//example.com/avatar.png",
+        }}}
+
+        self.assertEqual(
+            helper.cache_official_author_profile(event, GROUP_OPENID, "member"),
+            ("Webhook nickname", "https://example.com/avatar.png"),
+        )
+        self.assertEqual(
+            helper.resolve_official_nickname(_fake_event(None), GROUP_OPENID, "member"),
+            "Webhook nickname",
+        )
+        self.assertEqual(
+            helper.resolve_official_nickname(_fake_event(None), "other-group", "member"),
+            "",
+        )
+
+    def test_raw_data_completes_older_author_object(self):
+        event = _fake_event(None)
+        author = SimpleNamespace(member_openid="member", username="Legacy name")
+        event.message_obj = SimpleNamespace(raw_message=SimpleNamespace(author=author))
+        self.assertEqual(helper.official_author_profile(event), ("member", "Legacy name", ""))
+
+        event.message_obj.raw_message.raw_data = {"author": {
+            "member_openid": "member",
+            "member_nickname": "Raw nickname",
+            "avatar": "https://example.com/avatar.png",
+        }}
+        self.assertEqual(
+            helper.official_author_profile(event),
+            ("member", "Raw nickname", "https://example.com/avatar.png"),
+        )
+        self.assertEqual(
+            helper.cache_official_author_profile(event, GROUP_OPENID, "other-member"),
+            ("", ""),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
