@@ -25,6 +25,10 @@
       "description": "是否开启详细日志记录",
       "hint": "关闭后将隐藏'记录消息统计'等详细日志，只保留重要的系统日志和错误日志"
     },
+    "count_emoji_reactions": {
+      "description": "是否计入贴表情消息",
+      "hint": "开启后，QQ 群消息贴表情回应（如 OneBot/NapCat 的 group_msg_emoji_like / reaction 通知事件）也会计入发言次数；默认关闭以防止反复贴表情刷榜（取消贴表情始终不计入）"
+    },
     "rand": {
       "description": "排行榜显示人数",
       "hint": "排行榜中显示的用户数量，建议5-50人"

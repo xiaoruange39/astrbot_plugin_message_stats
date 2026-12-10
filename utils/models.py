@@ -532,6 +532,7 @@ class PluginConfig:
         self.if_send_pic = 1
         self.render_mode = "playwright"  # 渲染方式: playwright / t2i / text
         self.detailed_logging_enabled = True  # 默认开启详细日志，便于调试
+        self.count_emoji_reactions = False  # 默认不将贴表情回应计入发言次数
         
         # 定时功能配置
         self.timer_tasks: List[TimerTaskConfig] = []
@@ -629,6 +630,7 @@ class PluginConfig:
             "rank_trend_days": self.rank_trend_days,
             "if_send_pic": self.if_send_pic,
             "detailed_logging_enabled": self.detailed_logging_enabled,
+            "count_emoji_reactions": self.count_emoji_reactions,
             "timer_tasks": [task.to_dict() for task in self.timer_tasks],
             "timer_enabled": self.timer_enabled,
             "timer_push_time": self.timer_push_time,
@@ -713,6 +715,7 @@ class PluginConfig:
         config.if_send_pic = if_send_pic
         config.render_mode = str(data.get("render_mode", config.render_mode))
         config.detailed_logging_enabled = data.get("detailed_logging_enabled", True)
+        config.count_emoji_reactions = bool(data.get("count_emoji_reactions", False))
         timer_tasks_raw = data.get("timer_tasks", [])
         if isinstance(timer_tasks_raw, list):
             config.timer_tasks = [TimerTaskConfig.from_dict(task) for task in timer_tasks_raw if isinstance(task, dict)]

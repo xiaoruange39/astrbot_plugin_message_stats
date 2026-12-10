@@ -108,6 +108,7 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 | `rank_trend_days` | int | `7` | 总榜近期趋势统计天数（2-30） |
 | `render_mode` | string | `playwright` | 排行榜渲染方式：`playwright`（本地 Chromium 图片）、`t2i`（AstrBot 文转图服务）、`text`（纯文字）、`pdf`（本地 Chromium 导出 PDF 文件，外观与图片一致）。图片模式下 playwright/t2i 自动互相降级，均失败回退文字；pdf 生成失败自动降级为图片/文字 |
 | `detailed_logging_enabled` | bool | `true` | 是否开启详细日志记录 |
+| `count_emoji_reactions` | bool | `false` | 是否将 QQ 群消息贴表情回应（如 `group_msg_emoji_like` / `reaction`）计入发言次数；默认关闭以防刷榜 |
 | `timer_enabled` | bool | `false` | 是否启用定时推送排行榜功能 |
 | `timer_push_time` | string | `09:00` | 定时推送时间（支持 HH:MM 或 cron 格式） |
 | `timer_target_groups` | list | `[]` | 定时推送目标群组ID列表（支持群号或 unified_msg_origin 格式） |

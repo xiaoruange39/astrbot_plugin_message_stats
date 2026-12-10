@@ -415,7 +415,8 @@ class DataManager:
             if user_id in users_dict:
                 # 更新现有用户 - 使用add_message方法正确记录历史，同时更新昵称
                 user = users_dict[user_id]
-                user.nickname = nickname  # 重要：更新昵称以反映最新变化
+                if nickname and (nickname not in {user_id, f"用户{user_id}"} or not user.nickname):
+                    user.nickname = nickname  # 重要：更新昵称以反映最新变化，避免通知事件占位符覆盖真实昵称
                 user.avatar_url = avatar_url or user.avatar_url or fallback_avatar_url
                 today = datetime.now().date()
                 message_date = MessageDate.from_date(today)
