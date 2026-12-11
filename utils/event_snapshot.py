@@ -32,6 +32,87 @@ AVATAR_URL_KEYS = (
     "profile_image_url",
 )
 
+EMOJI_REACTION_NOTICE_TYPES = frozenset({
+    "group_msg_emoji_like",
+    "reaction",
+    "group_reaction",
+    "message_reaction",
+    "emoji_like",
+})
+
+EMOJI_REACTION_REMOVAL_SUBTYPES = frozenset({
+    "remove",
+    "delete",
+    "cancel",
+    "unlike",
+})
+
+
+def _clean_lower_text(value: Any) -> Optional[str]:
+    text = _clean_text(value)
+    return text.lower() if text else None
+
+
+def _is_false_flag(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value is False
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"false", "0", "no", "off"}
+    return False
+
+
+def is_emoji_reaction_event(event: Any) -> bool:
+    """Return True if the event represents a message emoji reaction notice."""
+    for source in _iter_sources(event):
+        post_type = _clean_lower_text(_read_value(source, "post_type"))
+        notice_type = _clean_lower_text(_read_value(source, "notice_type"))
+        sub_type = _clean_lower_text(_read_value(source, "sub_type"))
+        event_type = _clean_lower_text(_read_value(source, "event_type"))
+
+        if notice_type in EMOJI_REACTION_NOTICE_TYPES:
+            return True
+        if post_type == "notice" and sub_type in EMOJI_REACTION_NOTICE_TYPES:
+            return True
+        if event_type in EMOJI_REACTION_NOTICE_TYPES:
+            return True
+        if (
+            post_type == "notice"
+            and _read_value(source, "likes") is not None
+            and _read_value(source, "is_add") is not None
+        ):
+            return True
+    return False
+
+
+def is_emoji_reaction_removal(event: Any) -> bool:
+    """Return True if an emoji reaction event represents removing a reaction."""
+    for source in _iter_sources(event):
+        if _is_false_flag(_read_value(source, "is_add")):
+            return True
+        if _is_false_flag(_read_value(source, "is_set")):
+            return True
+        sub_type = _clean_lower_text(_read_value(source, "sub_type"))
+        if sub_type in EMOJI_REACTION_REMOVAL_SUBTYPES:
+            return True
+    return False
+
+
+def should_skip_emoji_reaction_event(
+    event: Any,
+    *,
+    count_emoji_reactions: bool = False,
+) -> bool:
+    """Return True when an emoji reaction notice should be excluded from message stats."""
+    if not is_emoji_reaction_event(event):
+        return False
+    if not count_emoji_reactions:
+        return True
+    return is_emoji_reaction_removal(event)
+
 
 def _clean_text(value: Any) -> Optional[str]:
     if value is None:

@@ -21,7 +21,10 @@ from astrbot.api import logger
 from .utils.data_manager import DataManager
 from .utils.image_generator import ImageGenerator, ImageGenerationError
 from .utils.member_cache_manager import MemberCacheManager
-from .utils.event_snapshot import extract_group_message_snapshot
+from .utils.event_snapshot import (
+    extract_group_message_snapshot,
+    should_skip_emoji_reaction_event,
+)
 from .utils.qq_official_helper import (
     cache_official_author_profile,
     is_official_platform,
@@ -281,8 +284,12 @@ class MessageStatsPlugin(Star):
     async def on_astrbot_loaded(self):
         """AstrBot 加载完成后注册戳一戳事件监听（仅 aiocqhttp 平台）"""
         try:
-            from astrbot.core.platform.platform_registry import get_platform_adapters
-            adapters = get_platform_adapters()
+            platform_manager = getattr(self.context, "platform_manager", None)
+            if platform_manager and hasattr(platform_manager, "get_insts"):
+                adapters = platform_manager.get_insts()
+            else:
+                from astrbot.core.platform.platform_registry import get_platform_adapters
+                adapters = get_platform_adapters()
             cqhttp = None
             for a in adapters:
                 if a.__class__.__name__ == "AiocqhttpAdapter":
@@ -600,7 +607,16 @@ class MessageStatsPlugin(Star):
             if self.plugin_config.detailed_logging_enabled:
                 self.logger.debug(f"群聊 {group_id} 在屏蔽列表中，跳过统计")
             return
-        
+
+        # 根据配置决定是否统计贴表情回应事件（如 OneBot/NapCat 的 group_msg_emoji_like）
+        if should_skip_emoji_reaction_event(
+            event,
+            count_emoji_reactions=bool(getattr(self.plugin_config, "count_emoji_reactions", False)),
+        ):
+            if self.plugin_config.detailed_logging_enabled:
+                self.logger.debug(f"跳过贴表情回应事件统计: group={group_id}, user={user_id}")
+            return
+
         # 收集群组的unified_msg_origin（重要：用于定时推送）
         await self._collect_group_unified_msg_origin(event)
         

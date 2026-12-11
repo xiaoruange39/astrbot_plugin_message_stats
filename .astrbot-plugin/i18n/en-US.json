@@ -25,6 +25,10 @@
       "description": "Detailed logging",
       "hint": "Disable to reduce log verbosity. Only system-level and error logs will be kept."
     },
+    "count_emoji_reactions": {
+      "description": "Count emoji reactions",
+      "hint": "When enabled, QQ group message emoji reaction notices (such as OneBot/NapCat group_msg_emoji_like or reaction) are counted as messages. Disabled by default to prevent leaderboard farming (removing a reaction is never counted)."
+    },
     "rand": {
       "description": "Leaderboard display count",
       "hint": "Number of users shown in the leaderboard, recommended 5-50."
