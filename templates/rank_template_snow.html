@@ -1,0 +1,110 @@
+{% extends 'snow_base.html' %}
+{% block title %}{{ title }}{% endblock %}
+{% block styles %}
+    header { height: 310px; padding-top: 32px; }
+    .group { max-width: 48%; margin: auto; font-size: 21px; font-weight: 600; }
+    h1 { margin: 9px 0 4px; font-size: 48px; }
+    .period { font-size: 19px; font-weight: 500; }
+    .total {
+        display: inline-flex; align-items: baseline; gap: 9px; padding: 5px 21px; margin-top: 17px;
+        border: 1px solid #ffffff80; border-radius: 30px; background: #ffffff82; font-size: 18px;
+    }
+    .night .total { background: #102441a6; border-color: #d6eaff5c; }
+    .total b { font-size: 26px; }
+    .container { max-width: 900px; margin: -14px auto 0; padding: 18px 16px 9px; }
+    .container::before, .container::after {
+        content: ''; position: absolute; top: 0; bottom: 0; width: 50px; opacity: .68;
+        background: radial-gradient(circle at 15px 28px, #fff 2px, transparent 3px) 0 0 / 100% 141px,
+                    radial-gradient(circle at 34px 87px, #fff 3px, transparent 4px) 0 0 / 100% 213px,
+                    radial-gradient(circle at 26px 9px, #fff 1px, transparent 2px) 0 0 / 100% 85px;
+    }
+    .container::before { right: 100%; }
+    .container::after { left: 100%; transform: rotate(180deg); }
+    .row {
+        display: grid; align-items: center; text-align: left; gap: 22px;
+        grid-template-columns: 60px 72px minmax(0,1fr) auto;
+        padding: 19px 23px 19px 14px; border-bottom: 1px solid var(--line);
+    }
+    .row:last-child { border: none; }
+    .row.me { background: var(--self); border-radius: 18px; box-shadow: inset 4px 0 var(--accent); }
+    .row.separator { margin-top: 14px; border-top: 2px dashed var(--bank); }
+    .rank { color: var(--muted); font-size: 26px; font-weight: 700; text-align: center; }
+    .medal {
+        position: relative; width: 46px; height: 46px; line-height: 40px; margin: auto; color: #884400;
+        background: linear-gradient(150deg, #fff2a7, #ffb13e); border: 3px solid #ffc454;
+        border-radius: 50%; box-shadow: inset 0 0 0 2px #ffffff95, 0 2px 0 var(--shadow);
+    }
+    .medal::after {
+        content: ''; position: absolute; top: 40px; left: 7px; width: 26px; height: 13px;
+        background: #e75849; clip-path: polygon(4% 0,96% 0,100% 100%,50% 58%,0 100%);
+    }
+    .place-2 { background: linear-gradient(150deg,#f3faff,#b5cde4); border-color: #b4cadf; color: #405e7b; }
+    .place-3 { background: linear-gradient(150deg,#ffdcc1,#ed966a); border-color: #e8a37c; color: #88452d; }
+    .avatar-wrap { position: relative; }
+    .avatar { width: 72px; height: 72px; }
+    .avatar-snow {
+        position: absolute; left: 4px; top: -8px; width: 64px; height: 28px;
+        transform-origin: 50% 44px; filter: drop-shadow(0 2px 2px #24507b40);
+    }
+    .place-2 + .avatar-wrap .avatar-snow { transform: rotate(12deg) scaleX(-1); }
+    .place-3 + .avatar-wrap .avatar-snow { transform: rotate(-14deg); }
+    .name { display: flex; align-items: center; gap: 12px; font-size: 24px; }
+    .name .tag { max-width: 45%; flex-shrink: 0; }
+    .my-label { color: white; background: #2478b7; font-size: 14px; padding: 1px 7px; border-radius: 6px; }
+    .date { font-size: 16px; margin-top: 4px; color: var(--muted); }
+    .trend { margin-top: 3px; color: var(--muted); font-size: 15px; }
+    .trend-up { color: var(--up); }
+    .trend-down { color: var(--down); }
+    .trend-new { color: var(--accent); }
+    .stats { text-align: right; color: var(--accent); font-weight: 600; }
+    .stats b { font-size: 30px; }
+    .share { display: grid; grid-template-columns: 94px 72px; align-items: center; gap: 8px; color: var(--muted); font-size: 16px; }
+    .bar { width: 94px; height: 6px; background: var(--line); border-radius: 6px; }
+    .bar i { display: block; height: 100%; background: linear-gradient(90deg,#64d7df,#448fdc); border-radius: inherit; }
+{% endblock %}
+{% block heading %}
+    {% set period, sep, heading = title.partition(']') %}
+    <div class="group clip">{{ group_name }}{% if show_group_id %} · {{ group_id }}{% endif %}</div>
+    <h1>{{ flake() }}{{ heading if sep else title }}{{ flake() }}</h1>
+    {% if sep %}<div class="period">{{ period.lstrip('[') }}</div>{% endif %}
+    <div class="total">总发言 <b>{{ total_messages }}</b> 条</div>
+{% endblock %}
+{% block content %}
+    <main class="container panel">
+        {{ snow_cap() }}
+        {% for item in user_items %}
+        <div class="row{% if item.is_current_user %} me{% endif %}{% if item.is_separator %} separator{% endif %}">
+            <div class="rank{% if item.rank <= 3 %} medal place-{{ item.rank }}{% endif %}">{{ item.rank }}</div>
+            <div class="avatar-wrap">
+                <img class="avatar" src="{{ item.avatar_url }}" alt="">
+                {% if item.rank <= 3 %}
+                <svg class="avatar-snow" viewBox="0 0 64 28" aria-hidden="true">
+                    <path fill="{{ '#9fc6ef' if is_dark else '#bde4fc' }}" d="M2 22Q6 7 31 6T62 20
+                        C64 26 58 27 55 22Q52 17 45 17C40 17 41 22 37 21S36 15 28 16
+                        Q22 18 17 17C10 16 12 26 6 27Q1 27 2 22Z"/>
+                    <path fill="var(--snow)" d="M2 22Q3 11 14 10Q19 1 29 4Q42 -2 50 9Q60 9 62 22
+                        Q55 15 45 14Q39 17 31 13Q24 16 18 14Q9 14 2 22Z"/>
+                    <path d="M18 10Q22 5 28 7M33 6L37 5" stroke="white" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+                </svg>
+                {% endif %}
+            </div>
+            <div>
+                <div class="name">
+                    <b class="clip">{{ item.nickname }}</b>
+                    {% if item.is_current_user %}<span class="my-label">我</span>{% endif %}
+                    {{ user_tag(item.title, item.title_color) }}
+                </div>
+                <div class="date clip">最近发言 · {{ item.last_date }}</div>
+                {% if item.trend_label %}<div class="trend trend-{{ item.trend_type or 'flat' }}">{{ item.trend_label }}</div>{% endif %}
+            </div>
+            <div class="stats">
+                <b>{{ item.total }}</b> 次
+                <div class="share">
+                    <span class="bar"><i style="width:{{ item.percentage }}%"></i></span>
+                    {{ '%.2f'|format(item.percentage) }}%
+                </div>
+            </div>
+        </div>
+        {% endfor %}
+    </main>
+{% endblock %}

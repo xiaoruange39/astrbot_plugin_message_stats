@@ -222,26 +222,22 @@ class ImageGenerator:
         self._font_css_cache_key = None
         self._font_css_cache_value = ""
 
-    def _update_template_path(self):
-        """根据主题配置更新模板路径（支持自动根据时间切换主题）"""
-        theme = getattr(self.config, 'theme', 'default')
-        auto_switch = getattr(self.config, 'auto_theme_switch', False)
-        
-        if auto_switch:
-            # 自动根据时间切换主题
-            theme = self._get_auto_theme(theme)
-            self.logger.info(f"自动主题切换已启用，当前时间匹配主题: {theme}")
-        
+    def _update_template_path(self) -> str:
+        """根据当前主题更新排行榜模板，并返回本次渲染使用的主题。"""
+        theme = self._resolve_current_theme()
         template_map = {
-        'default': 'rank_template_cartoon_light.html',
-        'cartoon_light': 'rank_template_cartoon_light.html',
-        'cartoon_dark': 'rank_template_cartoon_dark.html',
-        'liquid_glass': 'rank_template_liquid_glass.html',
-        'liquid_glass_dark': 'rank_template_liquid_glass_dark.html',
+            'default': 'rank_template_cartoon_light.html',
+            'cartoon_light': 'rank_template_cartoon_light.html',
+            'cartoon_dark': 'rank_template_cartoon_dark.html',
+            'liquid_glass': 'rank_template_liquid_glass.html',
+            'liquid_glass_dark': 'rank_template_liquid_glass_dark.html',
+            'snow': 'rank_template_snow.html',
+            'snow_dark': 'rank_template_snow.html',
         }
         template_file = template_map.get(theme, 'rank_template.html')
         self.template_path = self._templates_dir / template_file
         self.logger.info(f"使用排行榜主题: {theme}, 模板: {template_file}")
+        return theme
     
     def _get_auto_theme(self, base_theme: str) -> str:
         """根据当前时间自动选择合适的主题
@@ -270,25 +266,16 @@ class ImageGenerator:
             dark_h, dark_m = map(int, dark_time_str.split(':'))
             dark_minutes = dark_h * 60 + dark_m
             
-            # 深色→浅色 映射表（深色时段配置的主题在浅色时段自动映射）
-            light_theme_map = {
-                'cartoon_dark': 'cartoon_light',
-                'liquid_glass_dark': 'liquid_glass',
-            }
-            # 浅色→深色 映射表（浅色时段配置的主题在深色时段自动映射）
-            dark_theme_map = {
-                'liquid_glass': 'liquid_glass_dark',
-                'default': 'cartoon_dark',
+            # 先归一到浅色版，避免用户选择深色版时夜间回退到其他主题。
+            theme_pairs = {
                 'cartoon_light': 'cartoon_dark',
+                'liquid_glass': 'liquid_glass_dark',
+                'snow': 'snow_dark',
             }
-            
-            # 判断当前时间段
+            light_theme = {dark: light for light, dark in theme_pairs.items()}.get(base_theme, base_theme)
             if light_minutes <= current_minutes < dark_minutes:
-                # 浅色时间段：深色主题自动映射回浅色版本
-                return light_theme_map.get(base_theme, base_theme)
-            else:
-                # 深色时间段：浅色主题自动映射回深色版本
-                return dark_theme_map.get(base_theme, 'cartoon_dark')
+                return light_theme
+            return theme_pairs.get(light_theme, 'cartoon_dark')
         except (ValueError, AttributeError, KeyError, TypeError) as e:
             self.logger.warning(f"自动主题切换时间解析失败，使用默认主题: {e}")
             return base_theme
@@ -313,6 +300,7 @@ class ImageGenerator:
             try:
                 # 创建Jinja2环境，启用自动转义和缓存，但不启用异步
                 self.jinja_env = Environment(
+                    loader=FileSystemLoader(str(self._templates_dir)),
                     autoescape=select_autoescape(['html', 'xml']),
                     trim_blocks=True,
                     lstrip_blocks=True,
@@ -837,9 +825,6 @@ class ImageGenerator:
         Raises:
             ImageGenerationError: 图片生成失败时抛出
         """
-        # 每次生成图片时重新检查主题（支持自动主题切换实时生效）
-        self._update_template_path()
-        
         # 按需启动浏览器
         await self._ensure_browser()
         
@@ -945,9 +930,6 @@ class ImageGenerator:
         Raises:
             ImageGenerationError: PDF 生成失败时抛出（供上层降级到图片/文字）
         """
-        # 每次生成时重新检查主题（支持自动主题切换实时生效）
-        self._update_template_path()
-
         # 按需启动浏览器
         await self._ensure_browser()
 
@@ -1040,6 +1022,8 @@ class ImageGenerator:
         template_file = {
             'cartoon_light': 'personal_stats_cartoon_light.html',
             'cartoon_dark': 'personal_stats_cartoon_dark.html',
+            'snow': 'personal_stats_snow.html',
+            'snow_dark': 'personal_stats_snow.html',
         }.get(theme, 'personal_stats.html')
         template_path = self._templates_dir / template_file
         if not template_path.is_file():
@@ -1409,7 +1393,8 @@ class ImageGenerator:
         # 计算统计数据
         total_messages = processed_data['total_messages']
         
-        # 生成完整HTML
+        # 图片、PDF 和直接调用此方法的 T2I 共用同一次主题解析。
+        theme = self._update_template_path()
         html_template = await self._load_html_template()
         
         # 获取当前时间
@@ -1425,6 +1410,7 @@ class ImageGenerator:
             'group_id': self._escape_html_safe(str(group_info.group_id)),
             'show_group_id': not is_official_qq_openid(group_info.group_id),
             'title': self._escape_html_safe(title),
+            'is_dark': theme.endswith('_dark'),
             'total_messages': self._escape_html_safe(str(total_messages)),
             'user_count': self._escape_html_safe(str(len(users))),
             'current_time': self._escape_html_safe(current_time),

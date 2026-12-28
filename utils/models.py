@@ -499,7 +499,7 @@ class PluginConfig:
     支持数据序列化和反序列化，便于配置文件的读写。
     
     Attributes:
-        theme (str): 排行榜主题风格，支持 'default'（经典浅色）、'liquid_glass'（液态玻璃）、'liquid_glass_dark'（液态玻璃暗色）
+        theme (str): 排行榜主题风格，支持手绘卡通、液态玻璃和下雪主题的深浅色版本
         auto_theme_switch (bool): 是否根据时间自动切换主题
         theme_switch_times (dict): 自动切换主题的时间配置，如 {"light": "06:00", "dark": "18:00"}
         is_admin_restricted (int): 是否限制管理员操作，0为不限制，1为限制
@@ -521,7 +521,7 @@ class PluginConfig:
         >>> config.detailed_logging_enabled = False  # 隐藏详细日志
     """
     def __init__(self):
-        self.theme = "default"  # 排行榜主题风格: default, liquid_glass, liquid_glass_dark
+        self.theme = "default"  # 默认使用手绘卡通浅色
         self.font_path = ""  # 自定义图片字体路径
         self.auto_theme_switch = False  # 是否根据时间自动切换主题
         self.theme_switch_times = {"light": "06:00", "dark": "18:00"}  # 浅色/深色主题切换时间

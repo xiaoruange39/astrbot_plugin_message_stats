@@ -7,11 +7,11 @@
   "config": {
     "theme": {
       "description": "排行榜主题风格",
-      "hint": "图片显示排行榜的主题风格（启用自动主题切换后此设置将被覆盖）"
+      "hint": "下雪主题：snow（晴雪）、snow_dark（雪夜），同时适用于个人统计卡片"
     },
     "auto_theme_switch": {
       "description": "自动主题切换",
-      "hint": "启用后根据时间自动切换排行榜主题（浅色/深色），会覆盖下方的手动主题设置"
+      "hint": "启用后根据时间自动切换所选主题的浅色和深色版本"
     },
     "theme_switch_light_time": {
       "description": "浅色主题开始时间",

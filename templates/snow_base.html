@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="{{ 'night' if is_dark else 'day' }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}{% endblock %}</title>
+    <style>
+        {{ custom_font_css | safe }}
+        :root {
+            --sky: #85c9f1; --horizon: #ffefcf; --peak: #9bc5df; --ice: #edfaff;
+            --ridge: #70acc6; --fir: #21647b; --branch: #438da1; --snow: #fff;
+            --ground: #d9eefb; --bank: #bedff4; --panel: #fafdff; --line: #dcebf5;
+            --ink: #15395c; --muted: #53738e; --accent: #126baf; --self: #e0f2ff;
+            --up: #00836d; --down: #c45344; --shadow: #487db524;
+        }
+        .night {
+            --sky: #0d1e48; --horizon: #aa91c7; --peak: #425e95; --ice: #9db5e4;
+            --ridge: #304c79; --fir: #102947; --branch: #1e4167; --snow: #d9efff;
+            --ground: #102441; --bank: #213d61; --panel: #1a3354; --line: #304c6a;
+            --ink: #f0f7ff; --muted: #acc6e0; --accent: #89d8ff; --self: #22496d;
+            --up: #6ce6c2; --down: #ffac94; --shadow: #06152c50;
+        }
+        * { box-sizing: border-box; margin: 0; }
+        body {
+            background: var(--ground); color: var(--ink); text-align: center;
+            font: 18px/1.45 'Microsoft YaHei', 'PingFang SC', sans-serif;
+            font-variant-numeric: tabular-nums;
+        }
+        header { position: relative; isolation: isolate; background: linear-gradient(var(--sky), var(--horizon) 86%, var(--ground) 96%); }
+        .landscape { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; }
+        .flurry {
+            position: absolute; inset: 0; z-index: -1;
+            background: radial-gradient(circle at 12px 29px, #fff9 1.5px, transparent 2.5px) 0 0 / 83px 109px,
+                        radial-gradient(circle at 27px 12px, #fff9 2px, transparent 3px) 0 0 / 143px 87px,
+                        radial-gradient(circle at 36px 35px, #fffa 1px, transparent 1.6px) 0 0 / 51px 63px;
+            mask-image: linear-gradient(90deg, black 20%, #0002 40% 60%, black 80%);
+        }
+        h1 { display: flex; align-items: center; justify-content: center; gap: .45em; letter-spacing: .06em; }
+        .flake { width: .7em; height: .7em; color: white; }
+        .panel { position: relative; background: var(--panel); box-shadow: 0 12px 32px var(--shadow); border-radius: 26px; }
+        .snow-cap {
+            position: absolute; left: -1%; top: -22px; width: 102%; height: 58px;
+            pointer-events: none; filter: drop-shadow(0 3px 3px var(--shadow));
+        }
+        .avatar { display: block; border-radius: 50%; object-fit: cover; border: 3px solid var(--snow); box-shadow: 0 2px 9px var(--shadow); }
+        .clip { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+        .tag { display: inline-block; background: var(--self); color: var(--accent); font-size: 14px; padding: 3px 10px; border-radius: 8px; }
+        .tag.tinted { background: #f4f8ff; }
+        footer { padding: 25px 0 30px; color: var(--muted); font-size: 15px; line-height: 1.8; }
+        footer .flake { width: 17px; height: 17px; vertical-align: -3px; color: inherit; margin: 0 10px; }
+        {% block styles %}{% endblock %}
+    </style>
+</head>
+{% macro flake() -%}
+<svg class="flake" viewBox="-16 -16 32 32" aria-hidden="true"><use href="#crystal"/></svg>
+{%- endmacro %}
+{# 屋檐积雪：上沿堆起雪包，下沿留出几处自然垂落的雪舌。 #}
+{% macro snow_cap() -%}
+<svg class="snow-cap" viewBox="0 0 920 58" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+        <linearGradient id="snow-edge" x2="0" y2="1">
+            <stop offset="0.12" stop-color="var(--snow)"/>
+            <stop offset="0.56" stop-color="{{ '#90bde9' if is_dark else '#aed9f6' }}"/>
+            <stop offset="1" stop-color="var(--ice)"/>
+        </linearGradient>
+    </defs>
+    <path fill="url(#snow-edge)" d="M3 35Q6 21 40 20L875 20Q913 19 918 38
+        C918 56 902 59 899 43Q897 35 885 37Q873 40 866 34
+        C851 28 860 48 848 49C835 50 845 31 823 33Q783 38 754 31
+        C728 26 703 40 674 35S617 29 587 32C562 35 575 45 560 45
+        C544 45 559 30 531 32Q466 38 400 32T293 33Q262 37 237 33
+        C214 30 224 44 208 43S204 31 178 34Q142 39 108 32
+        C82 28 94 51 80 52C67 53 76 35 60 36Q37 40 27 36
+        C16 35 26 55 13 55Q0 54 3 35Z"/>
+    <path fill="var(--snow)" d="M3 35Q5 12 36 12Q61 -5 103 10Q137 6 157 14
+        C193 18 211 5 250 11S320 17 357 12Q392 4 426 13Q465 18 501 13
+        C539 4 569 15 611 14S667 2 707 12Q733 19 765 11Q784 5 806 10
+        Q846 -6 873 10Q913 8 918 38C912 38 907 26 888 28Q868 29 854 26
+        Q839 23 818 28Q782 30 752 25C727 20 700 34 673 29S611 23 581 27
+        Q562 31 535 26Q473 31 400 26T292 27Q264 31 236 27T177 28
+        Q145 33 107 26Q86 22 64 28C39 33 25 21 3 35Z"/>
+    <path fill="none" stroke="white" stroke-width="4" stroke-linecap="round" opacity=".88"
+          d="M23 19Q32 16 40 16Q63 2 94 12M371 14Q394 10 411 14M811 13Q842 2 865 12"/>
+</svg>
+{%- endmacro %}
+{% macro user_tag(label, color) -%}
+    {% if label %}<span class="tag clip{{ ' tinted' if color else '' }}"{% if color %} style="color:{{ color }}"{% endif %}>{{ label }}</span>{% endif %}
+{%- endmacro %}
+<body>
+    <header>
+        {# 直接绘制落雪，截图和 PDF 无需等待动画帧，也不依赖外部素材。 #}
+        <svg class="landscape" viewBox="0 0 1000 310" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+                <path id="arm" d="M0 0V-15M-4-11L0-7L4-11"/>
+                <g id="crystal" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                    {% for angle in range(0, 360, 60) %}<use href="#arm" transform="rotate({{ angle }})"/>{% endfor %}
+                </g>
+                <g id="pine">
+                    <path fill="var(--fir)" d="M-4 0v-28h8V0M0-126L-25-76l11-2-21 34 14-3-26 38Q0 5 47-9L21-47l14 3-21-34 11 2Z"/>
+                    <path fill="var(--branch)" d="M0-124L-25-76l11-2-21 34 14-3-26 38Q-22-11 0-26Z"/>
+                    <path fill="var(--ice)" d="M0-129L-22-83Q-8-82 1-92q9 8 20 8ZM-14-75l-17 25q15-1 30-12 13 10 32 12L14-75Q0-65-14-75ZM-21-43l-22 28q24-2 42-13 16 10 43 13L20-43Q-1-28-21-43Z"/>
+                    <path fill="var(--snow)" d="M0-130L-20-86q14-3 20-13l8 3ZM-14-76l-16 24q24-8 32-20-9 2-16-4ZM-21-44l-20 27q28-10 41-20-10 0-21-7Z"/>
+                </g>
+                <g id="window" stroke="#803b2f" stroke-width="3">
+                    <rect width="25" height="28" rx="2" fill="#ffda75"/><path d="M12 1v26M1 13h23" stroke-width="2"/>
+                    <path d="M-2 28h29" stroke="var(--snow)" stroke-linecap="round"/>
+                </g>
+                <radialGradient id="glow"><stop stop-color="#fff9cc" stop-opacity=".65"/><stop offset="1" stop-color="#ffedb8" stop-opacity="0"/></radialGradient>
+            </defs>
+            <!-- 日月、远山与林线 -->
+            <circle cx="789" cy="71" r="86" fill="url(#glow)"/>
+            <circle cx="789" cy="71" r="31" fill="{{ '#fff5cc' if is_dark else '#fff9db' }}"/>
+            {% if is_dark %}
+            <path d="M764 57q26 30 50 1a28 28 0 0 1-50 25Z" fill="#ffdfa7" opacity=".32"/>
+            {% endif %}
+            <path fill="var(--peak)" d="M0 161L86 116 124 139 221 67 354 183 414 160 549 244 697 126 743 156 893 91 1000 164V310H0Z"/>
+            <path fill="var(--ice)" d="M86 116l-33 40 31-14 22 12 18-15ZM221 67l-97 72 59-20-7 16 44-35 10 18 13-3 58 22ZM697 126l-62 51 47-20 15 5 7-12 39 6ZM893 91l-116 51 83-17 9 7 27-21 26 18 18-6Z"/>
+            <path fill="var(--ridge)" d="M0 131Q80 127 197 183T478 254Q635 223 710 181T1000 141V310H0Z"/>
+            <g opacity=".6">
+                {% for x,y,s in [(65,201,0.62),(117,200,0.48),(143,208,0.6),(168,220,0.42),(192,217,0.54),(222,239,0.41),(255,233,0.56),(285,241,0.38),(310,253,0.47),(341,250,0.28),(658,239,0.35),(682,240,0.54),(710,227,0.42),(735,229,0.69),(766,220,0.43),(914,210,0.65),(953,198,0.51)] %}
+                <use href="#pine" transform="translate({{ x }} {{ y }}) scale({{ s }})"/>
+                {% endfor %}
+            </g>
+            <path fill="var(--ice)" d="M0 195Q181 200 311 236T623 242Q866 176 1000 174V310H0Z"/>
+            <!-- 林中小屋 -->
+            <use href="#pine" transform="translate(940 226) scale(1.42)"/>
+            <use href="#pine" transform="translate(883 223) scale(.95)"/>
+            <g transform="translate(746 148)">
+                <path d="M115 0c-35-28 14-21-4-42" stroke="white" opacity=".48" stroke-width="8" fill="none" stroke-linecap="round"/>
+                <path fill="#843f39" d="M4 39h139v59H4zM105 28v-32h17v32Z"/>
+                <path fill="#bd5841" d="M4 40L46-1l43 41v58H4Z"/>
+                <path fill="#433a50" d="M-8 47L45-8h68l43 55H82L45 9 7 47Z"/>
+                <path fill="var(--ice)" d="M46-8h68l41 49H89Z"/>
+                <path d="M-6 42L45-8l44 49h65M45-8h68l41 49M104-4h20" fill="none" stroke="var(--snow)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+                <use href="#window" x="32" y="50"/><use href="#window" x="103" y="54"/>
+                <circle cx="45" cy="31" r="6" fill="#ffde82"/>
+                <circle cx="45" cy="65" r="41" fill="url(#glow)" opacity=".62"/>
+                <circle cx="115" cy="68" r="38" fill="url(#glow)" opacity=".62"/>
+            </g>
+            <path fill="var(--snow)" d="M0 223Q145 212 308 251T648 253Q832 212 1000 232V310H0Z"/>
+            <use href="#pine" transform="translate(20 263) scale(1.83)"/>
+            <use href="#pine" transform="translate(106 256) scale(1.34)"/>
+            <use href="#pine" transform="translate(987 276) scale(1.25)"/>
+            <use href="#pine" transform="translate(922 272) scale(.72)"/>
+            <!-- 围红围巾的雪人 -->
+            <g transform="translate(204 238) rotate(-8)">
+                <path d="M-23-8l-29-21m10 7-1-14M27-6l30-18m-16 9 5-15" stroke="#795048" stroke-width="4" stroke-linecap="round"/>
+                <g fill="white" stroke="#c3deef" stroke-width="2"><circle r="35"/><circle cy="-47" r="25"/></g>
+                <path d="M-23-58q4-35 42-13l4 11Z" fill="#df473b"/>
+                <path d="M-24-57l48-4M-23-28q22 10 45-1m-36 6q-9 11-7 25" stroke="#f35642" stroke-width="10" stroke-linecap="round" fill="none"/>
+                <circle cx="1" cy="-80" r="7" fill="white"/>
+                <path fill="#ff8939" d="M5-44l25 6-25 1Z"/>
+                <g fill="#213b51"><circle cx="-6" cy="-47" r="2.7"/><circle cx="12" cy="-47" r="2.7"/><circle cy="-9" r="3"/><circle cy="5" r="3"/></g>
+            </g>
+            <path fill="var(--bank)" d="M0 239Q201 260 347 273T709 260T1000 245V310H0Z"/>
+            <path fill="var(--ground)" d="M0 265Q136 239 365 267T761 272T1000 259V310H0Z"/>
+            <g fill="white" opacity=".86">
+                {% for x,y,r in [(14,102,3),(75,75,4),(111,211,3),(155,107,3),(218,37,4),(262,98,2),(314,65,3),(371,17,2),(631,126,3),(714,29,4),(738,87,3),(867,65,4),(905,24,3),(951,179,4),(988,127,3)] %}
+                <circle cx="{{ x }}" cy="{{ y }}" r="{{ r }}"/>
+                {% endfor %}
+            </g>
+            <g color="white" opacity=".86">
+                {% for x,y,s in [(118,46,0.95),(290,140,0.65),(66,170,0.52),(260,206,0.48),(689,63,0.71),(962,41,0.93),(856,134,0.48),(698,207,0.53),(920,240,0.8)] %}
+                <use href="#crystal" transform="translate({{ x }} {{ y }}) scale({{ s }}) rotate(18)"/>
+                {% endfor %}
+            </g>
+        </svg>
+        <div class="flurry"></div>
+        {% block heading %}{% endblock %}
+    </header>
+    {% block content %}{% endblock %}
+    <footer>
+        <div>{{ flake() }}AstrBot 发言统计 · {{ current_time }}{{ flake() }}</div>
+        {% if llm_token_info %}<div>{{ llm_token_info }}</div>{% endif %}
+    </footer>
+</body>
+</html>

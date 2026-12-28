@@ -7,11 +7,11 @@
   "config": {
     "theme": {
       "description": "Leaderboard theme",
-      "hint": "Visual theme for the leaderboard image. Overridden when auto theme switch is enabled."
+      "hint": "The snow (day) and snow_dark (night) themes also apply to personal stats cards."
     },
     "auto_theme_switch": {
       "description": "Auto theme switch",
-      "hint": "Automatically switch between light/dark themes based on time of day."
+      "hint": "Switch between the light and dark versions of the selected theme by time of day."
     },
     "theme_switch_light_time": {
       "description": "Light theme start time",

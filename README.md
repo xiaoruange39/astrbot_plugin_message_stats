@@ -98,9 +98,9 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `theme` | string | `default` | 排行榜主题风格：`default`（手绘卡通浅色）、`cartoon_light`（手绘卡通浅色）、`cartoon_dark`（手绘卡通深色）、`liquid_glass`（液态玻璃）、`liquid_glass_dark`（液态玻璃暗色） |
+| `theme` | string | `default` | 排行榜主题风格：`default`（手绘卡通浅色）、`cartoon_light`（手绘卡通浅色）、`cartoon_dark`（手绘卡通深色）、`liquid_glass`（液态玻璃）、`liquid_glass_dark`（液态玻璃暗色）、`snow`（晴雪）、`snow_dark`（雪夜） |
 | `font_path` | string | `` | 自定义图片字体路径，支持绝对路径或相对插件目录的相对路径；留空使用主题默认字体，路径无效时自动回退默认字体 |
-| `auto_theme_switch` | bool | `false` | 是否根据时间自动切换主题（浅色/深色），启用后会覆盖手动设置的 theme |
+| `auto_theme_switch` | bool | `false` | 按时间切换所选主题的深浅色版本。例如选择 `snow` 或 `snow_dark` 后，白天显示晴雪，夜间显示雪夜 |
 | `theme_switch_light_time` | string | `06:00` | 浅色主题开始时间，格式 HH:MM |
 | `theme_switch_dark_time` | string | `18:00` | 深色主题开始时间，格式 HH:MM |
 | `rand` | int | `20` | 排行榜显示人数（1-100） |
@@ -174,7 +174,10 @@ astrbot_plugin_message_stats/
 │   ├── rank_template_cartoon_light.html # 手绘卡通浅色主题
 │   ├── rank_template_cartoon_dark.html # 手绘卡通深色主题
 │   ├── rank_template_liquid_glass.html # 液态玻璃主题模板
-│   └── rank_template_liquid_glass_dark.html # 液态玻璃暗色主题模板
+│   ├── rank_template_liquid_glass_dark.html # 液态玻璃暗色主题模板
+│   ├── snow_base.html # 晴雪 / 雪夜共用的静态雪景（内嵌 SVG）
+│   ├── rank_template_snow.html # 下雪主题排行榜
+│   └── personal_stats_snow.html # 下雪主题个人统计卡
 └── utils/                # 工具模块
     ├── __init__.py
     ├── data_manager.py   # 数据管理

@@ -1,0 +1,53 @@
+{% extends 'snow_base.html' %}
+{% set is_dark = data.is_dark %}
+{% set custom_font_css = data.custom_font_css %}
+{% set current_time = data.current_time %}
+{% block title %}个人发言统计{% endblock %}
+{% block styles %}
+    header { height: 164px; padding-top: 31px; }
+    h1 { font-size: 25px; }
+    .panel { margin: -8px 18px 0; padding: 28px 22px 22px; border-radius: 20px; }
+    .snow-cap { top: -14px; height: 40px; }
+    .profile { display: flex; gap: 13px; align-items: center; }
+    .avatar { width: 66px; height: 66px; background: var(--self); line-height: 60px; font-size: 26px; }
+    .identity { min-width: 0; text-align: left; flex: 1; }
+    .id { font-size: 14px; color: var(--muted); }
+    .tag { max-width: 100%; margin-top: 4px; vertical-align: top; font-size: 13px; }
+    .rank { font-size: 14px; color: var(--muted); }
+    .rank b { display: block; font-size: 24px; color: var(--accent); }
+    .total { margin: 18px auto; color: var(--muted); font-size: 15px; }
+    .total b { font-size: 39px; display: block; color: var(--accent); }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 16px; }
+    .metric { padding: 12px; border-radius: 14px; background: var(--self); color: var(--muted); font-size: 14px; }
+    .metric b { display: block; color: var(--ink); font-size: 24px; }
+    .detail { display: flex; justify-content: space-between; padding: 11px 0; font-size: 15px; border-top: 1px solid var(--line); }
+    .detail span { color: var(--muted); }
+    .detail:last-child { padding-bottom: 0; }
+    footer { font-size: 13px; padding: 16px 0 20px; }
+{% endblock %}
+{% block heading %}
+    <h1>{{ flake() }}个人发言统计{{ flake() }}</h1>
+{% endblock %}
+{% block content %}
+    <main class="panel">
+        {{ snow_cap() }}
+        <div class="profile">
+            {% if data.avatar_url %}<img class="avatar" src="{{ data.avatar_url }}" alt="">
+            {% else %}<b class="avatar">{{ data.nickname[0] if data.nickname else '?' }}</b>{% endif %}
+            <div class="identity">
+                <h3 class="clip">{{ data.nickname }}</h3>
+                <div class="id clip">{{ data.user_id }}</div>
+                {{ user_tag(data.llm_title, data.llm_color) }}
+            </div>
+            <div class="rank"><b>#{{ data.rank }}</b>群内排名</div>
+        </div>
+        <div class="total"><b>{{ data.total }}</b>总发言数{% if data.percentage is defined %} · 占全群 {{ data.percentage }}%{% endif %}</div>
+        <div class="grid">
+            {% for label, value in [('今日', data.daily), ('昨日', data.yesterday), ('本周', data.weekly), ('本月', data.monthly)] %}
+            <div class="metric"><b>{{ value }}</b>{{ label }}发言</div>
+            {% endfor %}
+        </div>
+        <div class="detail"><span>活跃天数</span>{{ data.active_days }} 天</div>
+        <div class="detail"><span>最后互动</span>{{ data.last_date or '暂无记录' }}</div>
+    </main>
+{% endblock %}
