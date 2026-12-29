@@ -85,9 +85,17 @@
       "description": "LLM Provider ID",
       "hint": "Select the LLM Provider for title generation. Leave empty for default session provider."
     },
+    "llm_title_style": {
+      "description": "Global default title style",
+      "hint": "Choose the global default title style preset for groups without a per-group override."
+    },
+    "llm_group_title_styles": {
+      "description": "Per-group title styles",
+      "hint": "Configure individual title generation styles or custom prompts for specific groups (overrides the global default style)."
+    },
     "llm_system_prompt": {
       "description": "Title prompt",
-      "hint": "Customize title generation style and colors. Leave empty for default prompt."
+      "hint": "Used when Title generation style is set to Custom Prompt (or when customized under Default style). Leave empty to use the selected style preset."
     },
     "llm_max_retries": {
       "description": "LLM retries",
@@ -100,6 +108,10 @@
     "llm_enable_on_manual": {
       "description": "Manual query LLM",
       "hint": "Also generate titles on manual queries (e.g. 'leaderboard', 'today'). Note: consumes Tokens."
+    },
+    "llm_sync_qq_title": {
+      "description": "Sync titles to QQ group special titles",
+      "hint": "When enabled, newly generated LLM titles are also assigned to group members as real QQ group special titles via OneBot v11 (aiocqhttp, e.g. NapCat/Lagrange). Only works when the bot is the QQ group owner (automatically skipped otherwise)."
     }
   }
 }

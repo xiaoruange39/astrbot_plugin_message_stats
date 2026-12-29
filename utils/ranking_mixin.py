@@ -14,6 +14,7 @@ from astrbot.api.event import AstrMessageEvent
 from .exception_handlers import ExceptionConfig, exception_handler
 from .image_generator import ImageGenerationError
 from .llm_analyzer import LLMAnalyzer
+from .qq_title_helper import sync_qq_group_special_titles
 from .models import GroupInfo, PluginConfig, RankType, UserData
 from .platform_helper import PlatformHelper
 from .group_id_utils import get_fallback_group_name, is_placeholder_group_name
@@ -74,7 +75,13 @@ class RankingMixin:
                     group_data = await self.data_manager.get_group_data(group_id)
                     if group_data:
                         provider_id = getattr(config, 'llm_provider_id', '')
-                        system_prompt = getattr(config, 'llm_system_prompt', '')
+                        if hasattr(config, 'resolve_group_llm_prompt_config'):
+                            title_style, system_prompt = config.resolve_group_llm_prompt_config(
+                                group_id, group_info.unified_msg_origin
+                            )
+                        else:
+                            title_style = getattr(config, 'llm_title_style', 'default')
+                            system_prompt = getattr(config, 'llm_system_prompt', '')
                         max_retries = getattr(config, 'llm_max_retries', 2)
                         min_daily = getattr(config, 'llm_min_daily_messages', 0)
 
@@ -82,26 +89,32 @@ class RankingMixin:
                             context=self.context,
                             provider_id=provider_id,
                             system_prompt=system_prompt,
-                            max_retries=max_retries
+                            max_retries=max_retries,
+                            title_style=title_style,
                         )
 
                         grp_name = group_info.group_name if not is_placeholder_group_name(group_info.group_name, group_id) else get_fallback_group_name(group_id)
 
                         # 修复：llm_title 可能存为空字符串 ""（旧数据污染），统一视为无头衔处理
-                        # 同时无头衔用户也需要满足 min_daily_messages 才触发 LLM，避免低发言用户频繁触发
+                        # 同时无头衔或已切换头衔风格的用户也需要满足阈值才触发 LLM，避免低发言用户频繁触发
                         ranked_users_for_llm = filtered_data[:config.rand]
                         users_need_llm = []
                         users_with_title = []
                         min_daily = getattr(config, 'llm_min_daily_messages', 0)
+                        current_style_sig = llm_analyzer.style_signature
                         for u, period_count in ranked_users_for_llm:
                             # 判断是否有有效头衔（兼容空字符串脏数据）
                             has_title = bool(u.llm_title and u.llm_title.strip())
+                            style_changed = has_title and (u.llm_title_style or "default") != current_style_sig
                             # 上次生成头衔以来的总发言增量（不是当前周期发言数）
                             increment = u.message_count - u.llm_title_message_count
 
-                            if not has_title:
-                                # 无头衔用户：总发言增量达到阈值才触发 LLM
-                                if min_daily > 0 and increment < min_daily:
+                            if not has_title or style_changed:
+                                # 无头衔用户按增量阈值判断；风格切换时按总发言阈值判断
+                                if not style_changed and min_daily > 0 and increment < min_daily:
+                                    users_with_title.append(u)
+                                    continue
+                                if style_changed and min_daily > 0 and u.message_count < min_daily:
                                     users_with_title.append(u)
                                     continue
                                 users_need_llm.append(u)
@@ -161,6 +174,7 @@ class RankingMixin:
                                     user_data_item.llm_title = title_text
                                     user_data_item.llm_title_color = title_color if isinstance(info, dict) else None
                                     user_data_item.llm_title_message_count = user_data_item.message_count
+                                    user_data_item.llm_title_style = current_style_sig
                                     titles_map[user_data_item.user_id] = {
                                         "title": user_data_item.llm_title,
                                         "color": user_data_item.llm_title_color or "#7C3AED"
@@ -170,6 +184,17 @@ class RankingMixin:
                             if group_data_for_save:
                                 await self.data_manager.save_group_data(group_id, group_data_for_save)
                                 self.logger.info("头衔数据已持久化保存到文件")
+
+                            # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（仅机器人为 QQ 群主时生效）
+                            if getattr(config, "llm_sync_qq_title", False):
+                                await sync_qq_group_special_titles(
+                                    context=self.context,
+                                    group_id=group_id,
+                                    titles=titles,
+                                    unified_msg_origin=group_info.unified_msg_origin,
+                                    event=event,
+                                    blocked_users=getattr(config, "blocked_users", None),
+                                )
                         else:
                             self.logger.info(f"所有用户已有持久化头衔，无需LLM分析，使用已有头衔")
 

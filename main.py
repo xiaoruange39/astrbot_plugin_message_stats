@@ -59,7 +59,7 @@ def _install_feature_methods(*feature_classes):
     return decorator
 
 
-@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.2.8")
+@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.2.9")
 @_install_feature_methods(WebPanelMixin, StatsMixin, RankingMixin, HelpMixin)
 class MessageStatsPlugin(Star):
     """群发言统计插件
@@ -1121,6 +1121,144 @@ class MessageStatsPlugin(Star):
         except Exception as e:
             self.logger.error(f"设置图片模式失败: {e}", exc_info=True)
             yield event.plain_result("设置失败,请稍后重试")
+
+    async def _persist_group_title_styles_config(self):
+        """将更新后的按群头衔风格同步写入插件配置与 AstrBot Web 面板配置。"""
+        config = self.plugin_config
+        self.data_manager.set_plugin_config(config)
+        await self.data_manager.save_config(config)
+        if self.config is not None:
+            try:
+                serialized = [rule.to_dict() for rule in config.llm_group_title_styles]
+                if hasattr(self.config, "__setitem__"):
+                    self.config["llm_group_title_styles"] = serialized
+                if hasattr(self.config, "save_config"):
+                    result = self.config.save_config()
+                    if hasattr(result, "__await__"):
+                        await result
+            except Exception as e:
+                self.logger.warning(f"同步保存 AstrBot 按群头衔风格配置失败: {e}")
+
+    def _build_group_title_style_status_text(self, group_id: str, unified_msg_origin: str = "") -> str:
+        """生成当前群组头衔风格状态说明文本。"""
+        from .utils.llm_analyzer import TITLE_STYLE_LABELS, normalize_title_style
+
+        config = self.plugin_config
+        rule = config.get_matching_group_title_style_rule(group_id, unified_msg_origin)
+        global_key = normalize_title_style(config.llm_title_style)
+        global_label = TITLE_STYLE_LABELS.get(global_key, global_key)
+
+        if rule is not None:
+            eff_key = normalize_title_style(rule.title_style)
+            eff_label = TITLE_STYLE_LABELS.get(eff_key, eff_key)
+            source_text = "本群独立设置"
+        else:
+            eff_key = global_key
+            eff_label = global_label
+            source_text = "跟随全局默认"
+
+        prefix = (self._get_wake_prefixes() or ["/"])[0]
+        return (
+            f"🎨 本群头衔风格状态\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"• 当前生效：{eff_label}（{source_text}）\n"
+            f"• 全局默认：{global_label}\n"
+            f"• 可选风格：默认 / 抽象 / 文艺 / 修仙 / 中二 / 赛博 / 打工人\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"💡 管理员指令：\n"
+            f"• {prefix}设置发言榜头衔风格 文艺\n"
+            f"• {prefix}设置发言榜头衔风格 跟随全局"
+        )
+
+    @filter.command("发言榜头衔风格", alias={"查看头衔风格", "当前头衔风格"})
+    async def show_group_title_style(self, event: AstrMessageEvent):
+        """查看本群当前生效的头衔生成风格"""
+        event.should_call_llm(False)
+        group_id = event.get_group_id()
+        if not group_id:
+            yield event.plain_result("无法获取群组信息,请在群聊中使用此命令！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+            return
+
+        umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(str(group_id), "")
+        yield event.plain_result(self._build_group_title_style_status_text(str(group_id), umo))
+        async for result in self._yield_stop_command_event(event):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置发言榜头衔风格", alias={"设置头衔风格"})
+    async def set_group_title_style_cmd(self, event: AstrMessageEvent, style_arg: str = ""):
+        """为当前群组单独设置或重置头衔生成风格"""
+        try:
+            event.should_call_llm(False)
+            group_id = event.get_group_id()
+            if not group_id:
+                yield event.plain_result("无法获取群组信息,请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            group_id_str = str(group_id)
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id_str, "")
+            raw_arg = str(style_arg or "").strip()
+            if not raw_arg and hasattr(event, "message_str") and event.message_str:
+                parts = event.message_str.split(maxsplit=1)
+                if len(parts) > 1:
+                    raw_arg = parts[1].strip()
+
+            if not raw_arg:
+                yield event.plain_result(self._build_group_title_style_status_text(group_id_str, umo))
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            from .utils.llm_analyzer import (
+                TITLE_STYLE_LABELS,
+                normalize_title_style,
+                parse_title_style_input,
+            )
+
+            reset_aliases = {"跟随全局", "全局", "重置", "清除", "取消", "reset", "global", "clear"}
+            if raw_arg.lower() in reset_aliases or raw_arg in reset_aliases:
+                self.plugin_config.set_group_title_style(group_id_str, None, umo)
+                await self._persist_group_title_styles_config()
+                global_key = normalize_title_style(self.plugin_config.llm_title_style)
+                global_label = TITLE_STYLE_LABELS.get(global_key, global_key)
+                yield event.plain_result(
+                    f"✅ 已清除本群独立头衔风格设置，当前恢复跟随全局默认：{global_label}"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            parsed_style = parse_title_style_input(raw_arg)
+            if parsed_style is None or parsed_style == "custom":
+                yield event.plain_result(
+                    "❌ 未识别该头衔风格！\n"
+                    "可用预设：默认（趣味综合）、抽象、文艺、修仙、中二、赛博、打工人\n"
+                    "恢复全局：跟随全局（或 重置）\n"
+                    "（如需为本群单独编写自定义提示词，请在 AstrBot Web 插件配置页的「按群单独设置头衔风格」中配置）"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            self.plugin_config.set_group_title_style(group_id_str, parsed_style, umo)
+            await self._persist_group_title_styles_config()
+            label = TITLE_STYLE_LABELS.get(parsed_style, parsed_style)
+            yield event.plain_result(
+                f"✅ 本群专属头衔风格已设置为：{label}\n"
+                f"下次为本群生成头衔时将自动按新风格刷新！"
+            )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+        except Exception as e:
+            self.logger.error(f"设置本群头衔风格失败: {e}", exc_info=True)
+            yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
     
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("清除发言榜单")

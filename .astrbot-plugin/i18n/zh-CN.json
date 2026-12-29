@@ -85,9 +85,17 @@
       "description": "LLM Provider ID",
       "hint": "选择用于生成头衔的 LLM Provider。留空则使用当前会话的默认 Provider"
     },
+    "llm_title_style": {
+      "description": "全局默认头衔生成风格",
+      "hint": "选择全局默认的头衔风格预设（未单独配置专属风格的群组均使用此风格；切换风格后下次生成将自动按新风格刷新头衔）。"
+    },
+    "llm_group_title_styles": {
+      "description": "按群单独设置头衔风格",
+      "hint": "可添加多条群组专属规则，为不同群聊单独指定头衔风格（优先级高于全局默认风格）；也可在群内使用管理员命令设置。"
+    },
     "llm_system_prompt": {
       "description": "头衔生成提示词",
-      "hint": "用于控制头衔生成风格和颜色，留空则使用默认模板。"
+      "hint": "当「头衔生成风格」选为「自定义提示词」（或默认风格下手动修改了此提示词）时生效；留空则使用所选预设风格模板。"
     },
     "llm_max_retries": {
       "description": "LLM 重试次数",
@@ -100,6 +108,10 @@
     "llm_enable_on_manual": {
       "description": "手动查询时也启用LLM分析",
       "hint": "开启后，使用发言榜、今日发言榜等手动命令时也会调用LLM生成头衔（注意会产生Token消耗）"
+    },
+    "llm_sync_qq_title": {
+      "description": "同步下发头衔到 QQ 群专属头衔",
+      "hint": "开启后，在为群成员生成新头衔时，同步通过 OneBot v11（aiocqhttp，如 NapCat/Lagrange）将头衔下发为群友真实的 QQ 群专属头衔。仅在机器人是该 QQ 群群主时生效（非群主或非 OneBot 平台会自动跳过）。"
     }
   }
 }

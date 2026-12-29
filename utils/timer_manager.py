@@ -36,6 +36,7 @@ from .models import RankType, UserData, GroupInfo
 from .data_manager import DataManager
 from .image_generator import ImageGenerator
 from .llm_analyzer import LLMAnalyzer
+from .qq_title_helper import sync_qq_group_special_titles
 from .date_utils import get_current_date, get_week_start, get_month_start
 from .exception_handlers import safe_timer_operation, safe_generation, safe_data_operation
 from .group_id_utils import get_fallback_group_name, is_placeholder_group_name
@@ -681,9 +682,16 @@ class TimerManager:
         titles_map = None
         if config.llm_enabled:
             try:
-                # 使用 AstrBot 内部 Provider 系统调用 LLM
+                # 使用 AstrBot 内部 Provider 系统调用 LLM（优先匹配该群独立头衔风格配置）
                 provider_id = getattr(config, 'llm_provider_id', '')
-                system_prompt = getattr(config, 'llm_system_prompt', '')
+                group_umo = self.group_unified_msg_origins.get(str(group_id), "")
+                if hasattr(config, 'resolve_group_llm_prompt_config'):
+                    title_style, system_prompt = config.resolve_group_llm_prompt_config(
+                        group_id, group_umo
+                    )
+                else:
+                    title_style = getattr(config, 'llm_title_style', 'default')
+                    system_prompt = getattr(config, 'llm_system_prompt', '')
                 max_retries = getattr(config, 'llm_max_retries', 2)
                 min_daily = getattr(config, 'llm_min_daily_messages', 0)
                 
@@ -691,22 +699,25 @@ class TimerManager:
                     context=self.context,
                     provider_id=provider_id,
                     system_prompt=system_prompt,
-                    max_retries=max_retries
+                    max_retries=max_retries,
+                    title_style=title_style,
                 )
                 
                 # 修复：llm_title 可能存为空字符串 ""（旧数据污染），统一视为无头衔处理
-                # 无头衔用户也需要满足 min_daily_messages 才触发 LLM
+                # 无头衔用户或已切换头衔风格的用户也需要满足 min_daily_messages 才触发 LLM
                 users_need_llm = []
                 users_with_title = []
                 min_daily_msgs = getattr(config, 'llm_min_daily_messages', 0)
+                current_style_sig = llm_analyzer.style_signature
                 for u in group_data:
                     if u.message_count <= 0:
                         continue
                     # 判断是否有有效头衔（兼容空字符串脏数据）
                     has_title = bool(u.llm_title and u.llm_title.strip())
+                    style_changed = has_title and (u.llm_title_style or "default") != current_style_sig
                     
-                    if not has_title:
-                        # 无头衔用户：必须满足 min_daily 才触发 LLM
+                    if not has_title or style_changed:
+                        # 无头衔或风格已变更：满足阈值时触发 LLM 生成对应风格头衔
                         if min_daily_msgs > 0 and u.message_count < min_daily_msgs:
                             users_with_title.append(u)
                             continue
@@ -758,12 +769,15 @@ class TimerManager:
                                 user.llm_title = title_text
                                 user.llm_title_color = title_color
                                 user.llm_title_message_count = user.message_count
+                                user.llm_title_style = current_style_sig
                             else:
                                 title_text = info
                                 user.display_title = title_text
                                 user.display_title_color = None
                                 user.llm_title = title_text
                                 user.llm_title_color = None
+                                user.llm_title_message_count = user.message_count
+                                user.llm_title_style = current_style_sig
                             titles_map[user.user_id] = {
                                 "title": user.llm_title,
                                 "color": user.llm_title_color or "#7C3AED"
@@ -771,6 +785,16 @@ class TimerManager:
                     # 持久化头衔到文件
                     await self.data_manager.save_group_data(group_id, group_data)
                     self.logger.info("定时推送头衔数据已持久化保存到文件")
+
+                    # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（仅机器人为 QQ 群主时生效）
+                    if getattr(config, "llm_sync_qq_title", False):
+                        await sync_qq_group_special_titles(
+                            context=self.context,
+                            group_id=group_id,
+                            titles=titles,
+                            unified_msg_origin=self.group_unified_msg_origins.get(str(group_id), ""),
+                            blocked_users=getattr(config, "blocked_users", None),
+                        )
                 else:
                     self.logger.info(f"所有用户已有持久化头衔，无需LLM分析，使用已有头衔")
             except Exception as e:

@@ -42,6 +42,8 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 #### 管理命令
 - `#设置发言榜数量 [数量]` - 设置排行榜显示人数（1-100）
 - `#设置发言榜图片 [模式]` - 设置显示模式（1=图片，0=文字）
+- `#设置发言榜头衔风格 [风格]` - 单独设置本群的 LLM 头衔风格（如 `抽象`、`文艺`、`修仙`、`中二`、`赛博`、`打工人`、`默认`，填 `跟随全局` 恢复全局默认；别名：`#设置头衔风格`）
+- `#发言榜头衔风格` - 查看本群当前生效的头衔风格（别名：`#查看头衔风格`）
 - `#清除发言榜单` - 清除本群发言统计数据
 
 #### 个人统计命令
@@ -121,15 +123,27 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 | `dc_bot_token` | string | `` | Discord Bot Token，填写后可获取DC用户真实头像 |
 | `llm_enabled` | bool | `false` | 启用 LLM 发言头衔分析，定时推送排行榜时生成个性化头衔 |
 | `llm_provider_id` | string | `` | LLM Provider ID，留空使用默认 |
-| `llm_system_prompt` | text | 默认提示词 | 头衔生成提示词模板，可自定义风格和颜色 |
+| `llm_title_style` | string | `default` | 全局默认头衔生成风格：`default`（趣味综合）、`abstract`（抽象发癫）、`literary`（文艺诗意）、`xianxia`（修仙武侠）、`chuuni`（中二幻想）、`cyber`（赛博科技）、`workplace`（职场打工人）、`custom`（自定义提示词） |
+| `llm_group_title_styles` | template_list | `[]` | 按群单独设置头衔风格规则列表（可为不同群单独指定预设风格或该群专属提示词，优先级高于全局默认风格） |
+| `llm_system_prompt` | text | 默认提示词 | 头衔生成自定义提示词模板（选择 `custom` 或默认风格下手动修改时生效） |
 | `llm_max_retries` | int | `2` | LLM 调用失败时的重试次数 |
 | `llm_min_daily_messages` | int | `0` | 每日发言次数最小值，低于此值不生成头衔 |
 | `llm_enable_on_manual` | bool | `false` | 手动查询排行榜时也调用LLM分析（会产生Token消耗） |
+| `llm_sync_qq_title` | bool | `false` | 生成新头衔时同步下发为群友真实的 QQ 群专属头衔（仅 OneBot v11 / `aiocqhttp` 平台且机器人为 QQ 群主时生效） |
 
 ### 配置方式
 1. 通过AstrBot Web面板配置（推荐）
 2. 通过命令配置
 3. 编辑配置文件：`data/config.json`
+
+### LLM 多风格头衔与 QQ 群专属头衔同步
+
+开启 `llm_enabled` 后，插件可根据群友的发言次数、排名、活跃天数及表情包占比自动生成个性化头衔与配色徽章：
+
+- **内置风格预设（`llm_title_style`）**：支持 `default`（趣味综合）、`abstract`（抽象发癫）、`literary`（文艺诗意）、`xianxia`（修仙武侠）、`chuuni`（中二幻想）、`cyber`（赛博科技）、`workplace`（职场打工人）7 套风格预设，以及 `custom`（自定义提示词）。切换风格后，下一次生成会自动按新风格刷新群友头衔。
+- **按群独立设置风格（`llm_group_title_styles`）**：可在 Web 配置页添加多条「群组专属头衔风格」规则（支持为特定群单独选择风格或编写专属提示词），也可直接在群内由管理员发送 `/设置发言榜头衔风格 文艺`（或 `/设置发言榜头衔风格 跟随全局`）快捷调整。
+- **同步下发为 QQ 群专属头衔（`llm_sync_qq_title`）**：开启后，群友每次获得新生成的头衔时，插件会通过 OneBot v11（`aiocqhttp`，如 NapCat / Lagrange）调用 `set_group_special_title` 将头衔真实下发到群友名字旁。
+  - ⚠️ **权限说明**：QQ 官方限制只有 **QQ 群主** 才能设置群成员专属头衔；若机器人在某群仅为管理员/普通成员，或该群属于 QQ 官方 Bot / Telegram / Discord / 飞书平台，插件会自动跳过下发，不影响排行榜正常推送。
 
 ### PDF 导出与跨容器部署
 
@@ -187,8 +201,11 @@ astrbot_plugin_message_stats/
     ├── help_content.py   # 帮助菜单指令清单与文字回退
     ├── help_mixin.py     # 帮助菜单渲染与图片缓存
     ├── image_generator.py # 图片生成
+    ├── llm_analyzer.py   # LLM 多风格头衔分析与提示词管理
     ├── models.py         # 数据模型
     ├── platform_helper.py # 跨平台兼容辅助
+    ├── qq_official_helper.py # QQ 官方 Bot 头像/昵称/群名辅助
+    ├── qq_title_helper.py # OneBot QQ 群主专属头衔同步下发
     ├── timer_manager.py  # 定时管理
     └── validators.py     # 数据验证
 ```

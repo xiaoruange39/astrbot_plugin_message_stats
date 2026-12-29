@@ -10,7 +10,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, date
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from enum import Enum
 
 # 使用框架的日志记录器
@@ -112,6 +112,72 @@ class TimerTaskConfig:
             "push_time": self.push_time,
             "target_groups": self.target_groups,
             "rank_type": self.rank_type
+        }
+
+
+@dataclass
+class GroupTitleStyleConfig:
+    """按群单独设置的头衔风格规则（对应 Web 面板 template_list 单项）。"""
+
+    __template_key: str = "group_style"
+    enabled: bool = True
+    target_groups: List[str] = field(default_factory=list)
+    title_style: str = "abstract"
+    custom_prompt: str = ""
+
+    @staticmethod
+    def extract_group_match_keys(raw_group: Any) -> set:
+        """提取可用于跨格式比对群组的候选标识集合（兼容纯群号、UMO 及隔离会话格式）。"""
+        text = str(raw_group or "").strip()
+        if not text:
+            return set()
+        keys = {text}
+        if ":" in text:
+            tail = text.rsplit(":", 1)[-1].strip()
+            if tail:
+                keys.add(tail)
+                if "_" in tail:
+                    sub = tail.rsplit("_", 1)[-1].strip()
+                    if sub:
+                        keys.add(sub)
+        return keys
+
+    def matches_group(self, group_id: Any, unified_msg_origin: Any = "") -> bool:
+        """判断当前规则是否启用且匹配指定群组。"""
+        if not self.enabled or not self.target_groups:
+            return False
+        query_keys = self.extract_group_match_keys(group_id) | self.extract_group_match_keys(
+            unified_msg_origin
+        )
+        if not query_keys:
+            return False
+        for target in self.target_groups:
+            if query_keys & self.extract_group_match_keys(target):
+                return True
+        return False
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> 'GroupTitleStyleConfig':
+        rule = cls()
+        if not isinstance(data, dict):
+            return rule
+        rule.__template_key = str(data.get("__template_key", "group_style") or "group_style")
+        rule.enabled = bool(data.get("enabled", True))
+        groups = data.get("target_groups", data.get("group_ids", []))
+        if isinstance(groups, (str, int)):
+            groups = [str(groups)]
+        rule.target_groups = TimerTaskConfig.dedupe_groups(groups)
+        rule.title_style = str(data.get("title_style", "abstract") or "abstract").strip() or "abstract"
+        rule.custom_prompt = str(data.get("custom_prompt", "") or "")
+        return rule
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "__template_key": self.__template_key,
+            "enabled": self.enabled,
+            "target_groups": self.target_groups,
+            "title_style": self.title_style,
+            "custom_prompt": self.custom_prompt,
         }
 
 
@@ -283,6 +349,8 @@ class UserData:
     llm_title_color: Optional[str] = None
     # LLM 生成头衔时的用户发言数（持久化到文件），用于增量更新判断
     llm_title_message_count: int = 0
+    # LLM 生成头衔时对应的风格签名（持久化到文件），切换风格后自动刷新头衔
+    llm_title_style: Optional[str] = None
     # display_title / display_title_color 为运行时属性，从 llm_title / llm_title_color 映射而来
     # 兼容旧代码逻辑，用于图片生成等场景
     display_title: Optional[str] = None
@@ -416,6 +484,8 @@ class UserData:
         # 持久化头衔生成时的发言数（用于增量更新）
         if self.llm_title_message_count > 0:
             result["llm_title_message_count"] = self.llm_title_message_count
+        if self.llm_title_style:
+            result["llm_title_style"] = self.llm_title_style
         return result
 
     
@@ -481,7 +551,9 @@ class UserData:
         # 恢复头衔生成时的发言数（用于增量更新）
         if "llm_title_message_count" in data:
             user_data.llm_title_message_count = data["llm_title_message_count"]
-        
+        if "llm_title_style" in data:
+            user_data.llm_title_style = data["llm_title_style"]
+
         return user_data
 
     
@@ -554,11 +626,14 @@ class PluginConfig:
         # LLM 头衔分析配置
         self.llm_enabled = False
         self.llm_provider_id = ""
-        # 提示词默认空，由 LLMAnalyzer 的 DEFAULT_SYSTEM_PROMPT 兜底
+        self.llm_title_style = "default"
+        self.llm_group_title_styles: List[GroupTitleStyleConfig] = []
+        # 提示词默认空，由 LLMAnalyzer 的预设风格提示词兜底
         self.llm_system_prompt = ""
         self.llm_max_retries = 2
         self.llm_min_daily_messages = 0
         self.llm_enable_on_manual = False
+        self.llm_sync_qq_title = False
         # Telegram Bot Token（用于获取TG用户头像）
         self.tg_bot_token = ""
         
@@ -642,10 +717,13 @@ class PluginConfig:
             "milestone_targets": self.milestone_targets,
             "llm_enabled": self.llm_enabled,
             "llm_provider_id": self.llm_provider_id,
+            "llm_title_style": self.llm_title_style,
+            "llm_group_title_styles": [rule.to_dict() for rule in self.llm_group_title_styles],
             "llm_system_prompt": self.llm_system_prompt,
             "llm_max_retries": self.llm_max_retries,
             "llm_min_daily_messages": self.llm_min_daily_messages,
             "llm_enable_on_manual": self.llm_enable_on_manual,
+            "llm_sync_qq_title": self.llm_sync_qq_title,
             "llm_prompt_version": self.llm_prompt_version,
             "tg_bot_token": self.tg_bot_token,
             "dc_bot_token": self.dc_bot_token
@@ -750,10 +828,19 @@ class PluginConfig:
         # LLM 头衔分析配置
         config.llm_enabled = data.get("llm_enabled", False)
         config.llm_provider_id = data.get("llm_provider_id", "")
+        config.llm_title_style = str(data.get("llm_title_style", "default") or "default").strip() or "default"
+        group_styles_raw = data.get("llm_group_title_styles", [])
+        if isinstance(group_styles_raw, list):
+            config.llm_group_title_styles = [
+                GroupTitleStyleConfig.from_dict(item)
+                for item in group_styles_raw
+                if isinstance(item, dict)
+            ]
         config.llm_system_prompt = data.get("llm_system_prompt", "")
         config.llm_max_retries = data.get("llm_max_retries", 2)
         config.llm_min_daily_messages = data.get("llm_min_daily_messages", 0)
         config.llm_enable_on_manual = data.get("llm_enable_on_manual", False)
+        config.llm_sync_qq_title = bool(data.get("llm_sync_qq_title", False))
         config.llm_prompt_version = data.get("llm_prompt_version", "")
         
         # Token 配置（不持久化到磁盘，从 AstrBot 配置读取，已在初始化时通过 config 传入）
@@ -761,6 +848,91 @@ class PluginConfig:
         config.dc_bot_token = data.get("dc_bot_token", "")
         
         return config
+
+    def get_matching_group_title_style_rule(
+        self,
+        group_id: Any,
+        unified_msg_origin: Any = "",
+    ) -> Optional[GroupTitleStyleConfig]:
+        """查找目标群组命中的独立头衔风格规则（后添加的启用规则优先）。"""
+        for rule in reversed(self.llm_group_title_styles):
+            if rule.matches_group(group_id, unified_msg_origin):
+                return rule
+        return None
+
+    def resolve_group_llm_prompt_config(
+        self,
+        group_id: Any,
+        unified_msg_origin: Any = "",
+    ) -> Tuple[str, str]:
+        """解析指定群组应使用的 ``(title_style, system_prompt)`` 二元组。
+
+        若该群命中了启用的独立规则则使用群独立配置；否则回退到全局默认配置。
+        """
+        rule = self.get_matching_group_title_style_rule(group_id, unified_msg_origin)
+        if rule is None:
+            return self.llm_title_style, self.llm_system_prompt
+
+        raw_style = str(rule.title_style or "").strip()
+        if raw_style.lower() in {"custom", "自定义", "自定义提示词"}:
+            return "custom", (rule.custom_prompt.strip() or self.llm_system_prompt)
+        # 群独立规则明确指定了某个预设风格（包括 default），不混入全局自定义提示词
+        return raw_style or "default", ""
+
+    def set_group_title_style(
+        self,
+        group_id: Any,
+        title_style: Optional[str],
+        unified_msg_origin: Any = "",
+    ) -> None:
+        """为单个群组设置或清除独立头衔风格（供群内管理命令调用并同步回配置）。
+
+        Args:
+            group_id: 目标群号。
+            title_style: 规范化风格名；传入 ``None`` 表示清除该群独立设置（恢复跟随全局）。
+            unified_msg_origin: 可选的会话标识，一并清理可能以 UMO 形式填写的旧条目。
+        """
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        match_keys = GroupTitleStyleConfig.extract_group_match_keys(
+            gid
+        ) | GroupTitleStyleConfig.extract_group_match_keys(unified_msg_origin)
+
+        cleaned_rules: List[GroupTitleStyleConfig] = []
+        for rule in self.llm_group_title_styles:
+            remaining = [
+                target
+                for target in rule.target_groups
+                if not (match_keys & GroupTitleStyleConfig.extract_group_match_keys(target))
+            ]
+            if remaining:
+                rule.target_groups = remaining
+                cleaned_rules.append(rule)
+        self.llm_group_title_styles = cleaned_rules
+
+        if title_style is None:
+            return
+
+        # 若已有同预设风格且无专属自定义提示词的启用规则，直接并入以保持 Web 面板整洁
+        for rule in self.llm_group_title_styles:
+            if (
+                rule.enabled
+                and rule.title_style == title_style
+                and not rule.custom_prompt.strip()
+            ):
+                if gid not in rule.target_groups:
+                    rule.target_groups.append(gid)
+                return
+
+        self.llm_group_title_styles.append(
+            GroupTitleStyleConfig(
+                enabled=True,
+                target_groups=[gid],
+                title_style=title_style,
+                custom_prompt="",
+            )
+        )
 
 
 @dataclass
