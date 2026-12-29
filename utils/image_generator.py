@@ -9,7 +9,9 @@ import asyncio
 import aiofiles
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Union
-from datetime import datetime
+from datetime import date, datetime, timedelta
+import random
+import re
 import tempfile
 import os
 import traceback
@@ -183,13 +185,16 @@ class ImageGenerator:
         >>> image_path = await generator.generate_rank_image(users, group_info, "排行榜")
     """
     
-    def __init__(self, config: PluginConfig):
+    def __init__(self, config: PluginConfig, data_manager=None):
         """初始化图片生成器
         
         Args:
             config (PluginConfig): 插件配置对象，包含生成参数和设置
+            data_manager: 可选的数据管理器引用，用于获取群聊热门表情包缩略图等资源
         """
         self.config = config
+        self.data_manager = data_manager
+        self._custom_bg_stickers: Optional[List[Dict[str, Any]]] = None
         self.browser: Optional[Browser] = None
         self.page: Optional[Page] = None
         self.playwright = None
@@ -221,10 +226,28 @@ class ImageGenerator:
         self._avatar_cache: Dict[str, str] = {}
         self._font_css_cache_key = None
         self._font_css_cache_value = ""
+        self._geek_font_css_cache: Optional[str] = None
+        self._scrapbook_font_css_cache: Optional[str] = None
 
-    def _update_template_path(self) -> str:
-        """根据当前主题更新排行榜模板，并返回本次渲染使用的主题。"""
-        theme = self._resolve_current_theme()
+    def set_data_manager(self, data_manager) -> None:
+        """绑定数据管理器引用"""
+        self.data_manager = data_manager
+
+    @staticmethod
+    def _is_dark_theme(theme: str) -> bool:
+        """判断当前生效主题是否为深色系（geek 默认为深色黑曜石风格，geek_light 为浅色版）"""
+        return bool(theme and (theme.endswith('_dark') or theme == 'geek'))
+
+    def _resolve_rank_template(
+        self,
+        group_id: str = "",
+        unified_msg_origin: str = "",
+    ) -> tuple[str, Path]:
+        """根据指定群组（或全局默认）解析本次排行榜渲染使用的主题与模板路径。"""
+        theme = self._resolve_current_theme(
+            group_id=group_id,
+            unified_msg_origin=unified_msg_origin,
+        )
         template_map = {
             'default': 'rank_template_cartoon_light.html',
             'cartoon_light': 'rank_template_cartoon_light.html',
@@ -233,10 +256,27 @@ class ImageGenerator:
             'liquid_glass_dark': 'rank_template_liquid_glass_dark.html',
             'snow': 'rank_template_snow.html',
             'snow_dark': 'rank_template_snow.html',
+            'scrapbook': 'rank_template_scrapbook.html',
+            'scrapbook_dark': 'rank_template_scrapbook.html',
+            'geek': 'rank_template_geek.html',
+            'geek_light': 'rank_template_geek.html',
         }
         template_file = template_map.get(theme, 'rank_template.html')
-        self.template_path = self._templates_dir / template_file
+        template_path = self._templates_dir / template_file
+        self.template_path = template_path
         self.logger.info(f"使用排行榜主题: {theme}, 模板: {template_file}")
+        return theme, template_path
+
+    def _update_template_path(
+        self,
+        group_id: str = "",
+        unified_msg_origin: str = "",
+    ) -> str:
+        """根据当前主题更新排行榜模板，并返回本次渲染使用的主题。"""
+        theme, _ = self._resolve_rank_template(
+            group_id=group_id,
+            unified_msg_origin=unified_msg_origin,
+        )
         return theme
     
     def _get_auto_theme(self, base_theme: str) -> str:
@@ -271,6 +311,8 @@ class ImageGenerator:
                 'cartoon_light': 'cartoon_dark',
                 'liquid_glass': 'liquid_glass_dark',
                 'snow': 'snow_dark',
+                'scrapbook': 'scrapbook_dark',
+                'geek_light': 'geek',
             }
             light_theme = {dark: light for light, dark in theme_pairs.items()}.get(base_theme, base_theme)
             if light_minutes <= current_minutes < dark_minutes:
@@ -346,9 +388,10 @@ class ImageGenerator:
         """获取模板内容的哈希值，用于缓存验证"""
         return hashlib.md5(content.encode('utf-8')).hexdigest()
 
-    def _get_template_cache_key(self) -> str:
-        """获取基于当前模板路径的缓存键，确保不同主题模板各自独立缓存"""
-        return f"main_template:{self.template_path.stem}"
+    def _get_template_cache_key(self, template_path: Optional[Path] = None) -> str:
+        """获取基于模板路径的缓存键，确保不同主题模板各自独立缓存"""
+        target = template_path or self.template_path
+        return f"main_template:{target.stem}"
 
     def _resolve_font_path(self) -> Optional[Path]:
         font_path = str(getattr(self.config, 'font_path', '') or '').strip()
@@ -451,7 +494,96 @@ class ImageGenerator:
         self._font_css_cache_value = css
         return css
 
-    async def _apply_custom_font(self, page: Page):
+    def _get_geek_font_css(self) -> str:
+        """加载极客主题专属内置免费商用锐利字体（Chakra Petch + 未来荧黑 Glow Sans SC，SIL OFL 1.1）"""
+        if self._geek_font_css_cache is not None:
+            return self._geek_font_css_cache
+
+        geek_dir = Path(__file__).parent.parent / "fonts" / "geek"
+        specs = [
+            ("GeekChakraPetch", "chakra-petch-600.woff2", "font/woff2", "woff2", 600),
+            ("GeekChakraPetch", "chakra-petch-700.woff2", "font/woff2", "woff2", 700),
+            ("GeekGlowSansSC", "glow-sans-sc-500.woff", "font/woff", "woff", 500),
+            ("GeekGlowSansSC", "glow-sans-sc-700.woff", "font/woff", "woff", 700),
+        ]
+        rules: List[str] = []
+        for family, filename, mime, fmt, weight in specs:
+            fp = geek_dir / filename
+            if not fp.is_file():
+                continue
+            try:
+                b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+                rules.append(
+                    f"@font-face {{ font-family: '{family}'; "
+                    f"src: url(\"data:{mime};base64,{b64}\") format('{fmt}'); "
+                    f"font-weight: {weight}; font-style: normal; font-display: block; }}"
+                )
+            except OSError as e:
+                self.logger.warning(f"读取极客内置字体 {filename} 失败: {e}")
+
+        self._geek_font_css_cache = "\n".join(rules)
+        return self._geek_font_css_cache
+
+    def _get_scrapbook_font_css(self) -> str:
+        """加载手记主题专属内置免费商用日常中性笔手写字体（清松手写体2 + 悠哉标点/补字，SIL OFL 1.1）"""
+        if self._scrapbook_font_css_cache is not None:
+            return self._scrapbook_font_css_cache
+
+        scrap_dir = Path(__file__).parent.parent / "fonts" / "scrapbook"
+        rules: List[str] = []
+        yozai_fp = scrap_dir / "yozai-500.woff"
+        yozai_b64 = ""
+        if yozai_fp.is_file():
+            try:
+                yozai_b64 = base64.b64encode(yozai_fp.read_bytes()).decode("ascii")
+            except OSError as e:
+                self.logger.warning(f"读取手记内置补字字体失败: {e}")
+
+        # 大陆左下角中文标点优先使用 Yozai，避免台版居中逗号
+        if yozai_b64:
+            rules.append(
+                "@font-face { font-family: 'NotebookPunct'; "
+                f"src: url(\"data:font/woff;base64,{yozai_b64}\") format('woff'); "
+                "font-weight: 400 700; font-style: normal; font-display: block; "
+                "unicode-range: U+3001-3002, U+FF0C, U+FF1A-FF1B, U+FF01, U+FF1F; }"
+            )
+
+        jason_fp = scrap_dir / "jason-handwriting2-600.woff"
+        if jason_fp.is_file():
+            try:
+                jb64 = base64.b64encode(jason_fp.read_bytes()).decode("ascii")
+                rules.append(
+                    "@font-face { font-family: 'NotebookJasonHand'; "
+                    f"src: url(\"data:font/woff;base64,{jb64}\") format('woff'); "
+                    "font-weight: 400 700; font-style: normal; font-display: block; }"
+                )
+            except OSError as e:
+                self.logger.warning(f"读取手记内置手写字体失败: {e}")
+
+        if yozai_b64:
+            rules.append(
+                "@font-face { font-family: 'NotebookYozai'; "
+                f"src: url(\"data:font/woff;base64,{yozai_b64}\") format('woff'); "
+                "font-weight: 400 700; font-style: normal; font-display: block; }"
+            )
+
+        self._scrapbook_font_css_cache = "\n".join(rules)
+        return self._scrapbook_font_css_cache
+
+    async def _apply_custom_font(
+        self,
+        page: Page,
+        theme: Optional[str] = None,
+        html_content: str = "",
+    ):
+        # 极客主题与手记主题均自带专属内置字体（锐利科技体 / 真实钢笔手写体），不被全局卡通字体覆盖
+        eff_theme = theme or self._resolve_current_theme()
+        if (
+            eff_theme in ('geek', 'geek_light', 'scrapbook', 'scrapbook_dark')
+            or 'NotebookJasonHand' in html_content
+            or 'GeekChakraPetch' in html_content
+        ):
+            return
         css = self._get_custom_font_css()
         if css:
             await page.add_style_tag(content=css)
@@ -473,9 +605,12 @@ class ImageGenerator:
             }
         """)
 
-    async def _get_cached_template(self) -> Optional[Union[str, Template]]:
+    async def _get_cached_template(
+        self,
+        template_path: Optional[Path] = None,
+    ) -> Optional[Union[str, Template]]:
         """获取缓存的模板（使用模板路径区分的缓存键，确保深浅色主题独立缓存）"""
-        cache_key = self._get_template_cache_key()
+        cache_key = self._get_template_cache_key(template_path)
         async with self._cache_lock:
             cached = self._template_cache.get(cache_key)
             if cached:
@@ -484,12 +619,16 @@ class ImageGenerator:
             else:
                 self._cache_misses += 1
                 return None
-    
-    async def _update_template_cache(self, content: str):
+
+    async def _update_template_cache(
+        self,
+        content: str,
+        template_path: Optional[Path] = None,
+    ):
         """更新模板缓存（使用模板路径区分的缓存键）"""
         try:
             template_hash = self._get_template_hash(content)
-            cache_key = self._get_template_cache_key()
+            cache_key = self._get_template_cache_key(template_path)
             async with self._cache_lock:
                 self._template_cache[cache_key] = {
                     'content': content,
@@ -848,14 +987,21 @@ class ImageGenerator:
                 pass
                 
             # 设置页面内容（使用 load 而非 networkidle，避免外部资源加载超时）
+            group_theme = self._resolve_current_theme(
+                group_id=str(group_info.group_id) if group_info else "",
+                unified_msg_origin=str(getattr(group_info, "unified_msg_origin", "") or "") if group_info else "",
+            )
             await page.set_content(html_content, wait_until="load")
-            await self._apply_custom_font(page)
+            await self._apply_custom_font(page, theme=group_theme, html_content=html_content)
             await self._wait_for_assets(page)
 
-            # 动态调整页面高度和宽度，确保边距一致
+            # 动态调整页面高度和宽度，确保边距一致（支持模板通过 body[data-canvas-margin] 指定紧凑外边距）
             body_height = await page.evaluate("document.body.scrollHeight")
-            # 通过获取 container 的宽度加上两侧 padding 来确定精确的截图宽度
-            body_width = await page.evaluate("document.querySelector('.container') ? document.querySelector('.container').offsetWidth + 100 : document.body.scrollWidth")
+            body_width = await page.evaluate(
+                "(() => { const c = document.querySelector('.container'); if (!c) return document.body.scrollWidth; "
+                "const m = parseInt(document.body.dataset.canvasMargin || '100', 10); "
+                "return c.offsetWidth + (Number.isFinite(m) ? m : 100); })()"
+            )
             await page.set_viewport_size({"width": body_width, "height": body_height})
             
             # 生成临时文件路径（异步方式）
@@ -948,8 +1094,12 @@ class ImageGenerator:
             html_content = await self._generate_html(users, group_info, title, current_user_id, llm_token_usage, titles_map)
 
             # 设置页面内容（使用 load 而非 networkidle，避免外部资源加载超时）
+            group_theme = self._resolve_current_theme(
+                group_id=str(group_info.group_id) if group_info else "",
+                unified_msg_origin=str(getattr(group_info, "unified_msg_origin", "") or "") if group_info else "",
+            )
             await page.set_content(html_content, wait_until="load")
-            await self._apply_custom_font(page)
+            await self._apply_custom_font(page, theme=group_theme, html_content=html_content)
             await self._wait_for_assets(page)
 
             # 强制使用屏幕媒体，避免触发 @media print 改变外观，保证与截图一致
@@ -957,7 +1107,11 @@ class ImageGenerator:
 
             # 动态测量内容宽高，保证 PDF 尺寸与截图版一致（复用 generate_rank_image 的测量逻辑）
             body_height = await page.evaluate("document.body.scrollHeight")
-            body_width = await page.evaluate("document.querySelector('.container') ? document.querySelector('.container').offsetWidth + 100 : document.body.scrollWidth")
+            body_width = await page.evaluate(
+                "(() => { const c = document.querySelector('.container'); if (!c) return document.body.scrollWidth; "
+                "const m = parseInt(document.body.dataset.canvasMargin || '100', 10); "
+                "return c.offsetWidth + (Number.isFinite(m) ? m : 100); })()"
+            )
 
             # 生成临时文件路径
             temp_filename = f"rank_pdf_{uuid.uuid4().hex}.pdf"
@@ -1015,15 +1169,145 @@ class ImageGenerator:
 
     PERSONAL_STATS_WIDTH = 480
 
+    _SCRAPBOOK_TAPE_COLORS = ('#ff9a8b', '#7bdff2', '#ffe066', '#8ce99a', '#cdb4db', '#ffc078')
+    _TITLE_DATE_RE = re.compile(r'(\d{4})年(\d{1,2})月(\d{1,2})日')
+
+    @classmethod
+    def _extract_target_dates_from_title(cls, title: str) -> Optional[List[str]]:
+        """从排行榜标题中解析日期范围（用于匹配当日/指定日期最常用的表情包）。"""
+        matches = cls._TITLE_DATE_RE.findall(str(title or ''))
+        if not matches:
+            return None
+        try:
+            parsed = [date(int(y), int(m), int(d)) for y, m, d in matches]
+        except ValueError:
+            return None
+        if len(parsed) == 1:
+            return [str(parsed[0])]
+        start_d, end_d = min(parsed[0], parsed[-1]), max(parsed[0], parsed[-1])
+        span = (end_d - start_d).days
+        if span < 0 or span > 35:
+            return [str(end_d)]
+        return [str(start_d + timedelta(days=offset)) for offset in range(span + 1)]
+
+    async def _fetch_raw_top_stickers(
+        self,
+        group_id: str,
+        target_dates: Optional[List[str]] = None,
+        limit: int = 8,
+    ) -> List[Dict[str, Any]]:
+        """读取群组高频表情包原始条目（支持测试注入 _custom_bg_stickers）。"""
+        if self._custom_bg_stickers is not None:
+            return list(self._custom_bg_stickers)[:limit]
+        if not self.data_manager or not group_id or not hasattr(self.data_manager, 'get_top_group_stickers'):
+            return []
+        try:
+            return await self.data_manager.get_top_group_stickers(
+                str(group_id),
+                target_dates=target_dates,
+                limit=limit,
+            )
+        except Exception as e:
+            self.logger.debug(f"获取群组热门表情包失败: {e}")
+            return []
+
+    async def _build_scrapbook_bg_stickers(
+        self,
+        group_id: str,
+        title: str = "",
+        user_count: int = 5,
+        for_personal_card: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """为笔记本手记主题生成大小错落、背面双面胶粘贴的表情包贴纸布局。"""
+        if for_personal_card:
+            # (位置样式, 旋转角度区间, 尺寸区间px [大/小/中错落])
+            slots = [
+                ("top: 72px; right: 20px;", (6, 14), (108, 124)),
+                ("bottom: 26px; left: 94px;", (-14, -6), (60, 74)),
+                ("top: 46%; right: 112px;", (-11, -4), (78, 92)),
+            ]
+        else:
+            # 大贴纸、中贴纸、迷你小贴纸错落分布在纸页各处（避开最左侧线圈装订区），像随手撕下双面胶背纸贴在手账本上
+            slots = [
+                ("top: 56px; right: 28px;", (6, 13), (144, 170)),
+                ("top: 170px; left: 248px;", (-13, -5), (72, 90)),
+                ("bottom: 26px; right: 42px;", (-11, -4), (112, 134)),
+            ]
+            if user_count >= 5:
+                slots.extend([
+                    ("top: 40%; right: 152px;", (-14, -6), (130, 154)),
+                    ("top: 64%; left: 154px;", (6, 13), (66, 84)),
+                ])
+            if user_count >= 10:
+                slots.extend([
+                    ("top: 29%; right: 28px;", (7, 14), (76, 94)),
+                    ("top: 56%; right: 36px;", (-12, -5), (140, 164)),
+                    ("top: 80%; left: 302px;", (5, 12), (68, 86)),
+                ])
+
+        target_dates = self._extract_target_dates_from_title(title)
+        raw_stickers = await self._fetch_raw_top_stickers(
+            group_id=group_id,
+            target_dates=target_dates,
+            limit=len(slots),
+        )
+        if not raw_stickers:
+            return []
+
+        rng = random.Random(f"{group_id}:{title}:{len(raw_stickers)}")
+        # 手工剪裁形态池：大部分为梯形或缺角手剪，仅少数（约1张）接近规整方形
+        imperfect_cuts = [
+            "trapezoid-a",
+            "missing-tr",
+            "trapezoid-b",
+            "missing-bl",
+            "trapezoid-snip",
+            "missing-tl",
+        ]
+        rng.shuffle(imperfect_cuts)
+        total_n = min(len(raw_stickers), len(slots))
+        cut_plan = [imperfect_cuts[i % len(imperfect_cuts)] for i in range(total_n)]
+        if total_n >= 3:
+            # 仅随机挑 1 张作为剪得比较规整的“少数完美”贴纸，其余全部保持手工梯形/缺角感
+            perfect_idx = rng.randrange(total_n)
+            cut_plan[perfect_idx] = "perfect"
+
+        placed: List[Dict[str, Any]] = []
+        for idx, st in enumerate(raw_stickers[:len(slots)]):
+            data_uri = self._validate_url_safe(str(st.get("data_uri") or ""))
+            if not data_uri:
+                continue
+            pos_style, rot_range, size_range = slots[idx]
+            size = rng.randint(size_range[0], size_range[1])
+            rotate = round(rng.uniform(rot_range[0], rot_range[1]), 1)
+            cut_shape = cut_plan[idx] if idx < len(cut_plan) else "trapezoid-a"
+            placed.append({
+                "key": str(st.get("key") or f"st_{idx}"),
+                "data_uri": data_uri,
+                "count": int(st.get("count", 1) or 1),
+                "pos_style": pos_style,
+                "size": size,
+                "rotate": rotate,
+                "cut_shape": cut_shape,
+            })
+        return placed
+
     @safe_generation(default_return=None)
     async def build_personal_stats_html(self, data: dict) -> Optional[str]:
         """构建个人发言统计卡片的 HTML。"""
-        theme = self._resolve_current_theme()
+        theme = self._resolve_current_theme(
+            group_id=str(data.get('group_id') or ''),
+            unified_msg_origin=str(data.get('unified_msg_origin') or ''),
+        )
         template_file = {
             'cartoon_light': 'personal_stats_cartoon_light.html',
             'cartoon_dark': 'personal_stats_cartoon_dark.html',
             'snow': 'personal_stats_snow.html',
             'snow_dark': 'personal_stats_snow.html',
+            'scrapbook': 'personal_stats_scrapbook.html',
+            'scrapbook_dark': 'personal_stats_scrapbook.html',
+            'geek': 'personal_stats_geek.html',
+            'geek_light': 'personal_stats_geek.html',
         }.get(theme, 'personal_stats.html')
         template_path = self._templates_dir / template_file
         if not template_path.is_file():
@@ -1033,10 +1317,24 @@ class ImageGenerator:
             self.logger.warning("Jinja2 不可用，无法渲染个人卡片模板")
             return None
 
+        bg_stickers = data.get('bg_stickers')
+        if bg_stickers is None and theme in ('scrapbook', 'scrapbook_dark'):
+            bg_stickers = await self._build_scrapbook_bg_stickers(
+                group_id=str(data.get('group_id') or ''),
+                title='个人发言手记',
+                user_count=3,
+                for_personal_card=True,
+            )
+
+        is_geek = theme in ('geek', 'geek_light')
+        is_scrapbook = theme in ('scrapbook', 'scrapbook_dark')
         template_data = {
             **data,
-            'is_dark': theme.endswith('_dark'),
-            'custom_font_css': self._get_custom_font_css(),
+            'bg_stickers': bg_stickers or [],
+            'is_dark': self._is_dark_theme(theme),
+            'custom_font_css': '' if (is_geek or is_scrapbook) else self._get_custom_font_css(),
+            'geek_font_css': self._get_geek_font_css() if is_geek else '',
+            'scrapbook_font_css': self._get_scrapbook_font_css() if is_scrapbook else '',
             'current_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
         async with aiofiles.open(template_path, 'r', encoding='utf-8') as f:
@@ -1058,7 +1356,7 @@ class ImageGenerator:
 
             # 将HTML内容设置到页面
             await page.set_content(html_content, wait_until='networkidle')
-            await self._apply_custom_font(page)
+            await self._apply_custom_font(page, html_content=html_content)
             await self._wait_for_assets(page)
 
             # 动态调整高度以适应内容，但不小于最小高度
@@ -1241,10 +1539,17 @@ class ImageGenerator:
                 except Exception as e:
                     self.logger.warning(f"清理里程碑临时文件失败: {e}")
     
-    def _resolve_current_theme(self) -> str:
-        """解析当前实际生效的主题（考虑自动切换）"""
-        theme = getattr(self.config, 'theme', 'default')
-        if getattr(self.config, 'auto_theme_switch', False):
+    def _resolve_current_theme(
+        self,
+        group_id: str = "",
+        unified_msg_origin: str = "",
+    ) -> str:
+        """解析当前实际生效的主题（优先匹配群组独立规则，并考虑昼夜自动切换）"""
+        cfg = self.config
+        if (group_id or unified_msg_origin) and hasattr(cfg, "resolve_for_group"):
+            cfg = cfg.resolve_for_group(group_id, unified_msg_origin)
+        theme = getattr(cfg, 'theme', 'default') or 'default'
+        if getattr(cfg, 'auto_theme_switch', False):
             theme = self._get_auto_theme(theme)
         return theme
 
@@ -1272,7 +1577,7 @@ class ImageGenerator:
             'tips': meta.get('tips', []),
             'version': meta.get('version', ''),
             'sections': sections,
-            'is_dark': self._resolve_current_theme().endswith('_dark'),
+            'is_dark': self._is_dark_theme(self._resolve_current_theme()),
             'custom_font_css': self._get_custom_font_css(),
         }
 
@@ -1393,9 +1698,14 @@ class ImageGenerator:
         # 计算统计数据
         total_messages = processed_data['total_messages']
         
-        # 图片、PDF 和直接调用此方法的 T2I 共用同一次主题解析。
-        theme = self._update_template_path()
-        html_template = await self._load_html_template()
+        # 图片、PDF 和直接调用此方法的 T2I 共用同一次按群主题解析。
+        gid = str(group_info.group_id) if group_info else ""
+        umo = str(getattr(group_info, "unified_msg_origin", "") or "") if group_info else ""
+        theme, target_template_path = self._resolve_rank_template(
+            group_id=gid,
+            unified_msg_origin=umo,
+        )
+        html_template = await self._load_html_template(target_template_path)
         
         # 获取当前时间
         current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1405,21 +1715,40 @@ class ImageGenerator:
         if llm_token_usage and llm_token_usage.get("total_tokens", 0) > 0:
             llm_token_text = f"LLM Token 消耗: {llm_token_usage.get('total_tokens', 0)} (输入{llm_token_usage.get('prompt_tokens', 0)}+输出{llm_token_usage.get('completion_tokens', 0)})"
         
+        bg_stickers: List[Dict[str, Any]] = []
+        if theme in ('scrapbook', 'scrapbook_dark'):
+            bg_stickers = await self._build_scrapbook_bg_stickers(
+                group_id=str(group_info.group_id) if group_info else '',
+                title=title,
+                user_count=len(users),
+                for_personal_card=False,
+            )
+
+        is_geek = theme in ('geek', 'geek_light')
+        is_scrapbook = theme in ('scrapbook', 'scrapbook_dark')
         template_data = {
             'group_name': self._escape_html_safe(self._get_display_group_name(group_info)),
             'group_id': self._escape_html_safe(str(group_info.group_id)),
             'show_group_id': not is_official_qq_openid(group_info.group_id),
             'title': self._escape_html_safe(title),
-            'is_dark': theme.endswith('_dark'),
+            'is_dark': self._is_dark_theme(theme),
             'total_messages': self._escape_html_safe(str(total_messages)),
             'user_count': self._escape_html_safe(str(len(users))),
             'current_time': self._escape_html_safe(current_time),
-            'custom_font_css': self._get_custom_font_css(),
-            'llm_token_info': self._escape_html_safe(llm_token_text) if llm_token_text else ""
+            'custom_font_css': '' if (is_geek or is_scrapbook) else self._get_custom_font_css(),
+            'geek_font_css': self._get_geek_font_css() if is_geek else '',
+            'scrapbook_font_css': self._get_scrapbook_font_css() if is_scrapbook else '',
+            'llm_token_info': self._escape_html_safe(llm_token_text) if llm_token_text else "",
+            'bg_stickers': bg_stickers,
         }
         
         # 生成HTML内容（优化渲染逻辑）
-        return await self._render_html_template(html_template, template_data, processed_data['user_items'])
+        return await self._render_html_template(
+            html_template,
+            template_data,
+            processed_data['user_items'],
+            template_path=target_template_path,
+        )
     
     def _process_user_data_batch(self, users: List[UserData], current_user_id: Optional[str], 
                                   titles_map: Optional[Dict[str, str]] = None, group_info=None) -> Dict[str, Any]:
@@ -1523,12 +1852,18 @@ class ImageGenerator:
         }
 
     
-    async def _render_html_template(self, template_content: str, template_data: Dict[str, Any], user_items: List[Dict[str, Any]]) -> str:
+    async def _render_html_template(
+        self,
+        template_content: str,
+        template_data: Dict[str, Any],
+        user_items: List[Dict[str, Any]],
+        template_path: Optional[Path] = None,
+    ) -> str:
         """优化的HTML模板渲染方法"""
         try:
             if JINJA2_AVAILABLE and self.jinja_env:
                 # 使用缓存的模板
-                cached_template = await self._get_cached_template()
+                cached_template = await self._get_cached_template(template_path)
                 if cached_template and isinstance(cached_template, Template):
                     template_data['user_items'] = user_items
                     return cached_template.render(**template_data)
@@ -2070,11 +2405,12 @@ class ImageGenerator:
         return self._generate_avatar_svg_data_uri(nickname, user_id_str)
     
     @safe_file_operation(default_return="")
-    async def _load_html_template(self) -> str:
+    async def _load_html_template(self, template_path: Optional[Path] = None) -> str:
         """加载HTML模板（简化缓存逻辑）"""
+        target_path = template_path or self.template_path
         try:
             # 尝试从缓存获取
-            cached_template = await self._get_cached_template()
+            cached_template = await self._get_cached_template(target_path)
             if cached_template:
                 if isinstance(cached_template, str):
                     return cached_template
@@ -2085,33 +2421,33 @@ class ImageGenerator:
                     return str(cached_template)
             
             # 缓存未命中，从文件加载
-            if os.path.exists(self.template_path):
-                async with aiofiles.open(self.template_path, 'r', encoding='utf-8') as f:
+            if os.path.exists(target_path):
+                async with aiofiles.open(target_path, 'r', encoding='utf-8') as f:
                     content = await f.read()
                 
                 # 更新缓存
-                await self._update_template_cache(content)
+                await self._update_template_cache(content, target_path)
                 return content
             else:
-                self.logger.warning(f"模板文件不存在: {self.template_path}")
+                self.logger.warning(f"模板文件不存在: {target_path}")
                 # 使用默认模板
                 default_template = await self._get_default_template()
-                await self._update_template_cache(default_template)
+                await self._update_template_cache(default_template, target_path)
                 return default_template
         except FileNotFoundError as e:
             self.logger.warning(f"模板文件未找到: {e}")
             default_template = await self._get_default_template()
-            await self._update_template_cache(default_template)
+            await self._update_template_cache(default_template, target_path)
             return default_template
         except PermissionError as e:
             self.logger.error(f"模板文件权限错误: {e}")
             default_template = await self._get_default_template()
-            await self._update_template_cache(default_template)
+            await self._update_template_cache(default_template, target_path)
             return default_template
         except UnicodeDecodeError as e:
             self.logger.error(f"模板文件编码错误: {e}")
             default_template = await self._get_default_template()
-            await self._update_template_cache(default_template)
+            await self._update_template_cache(default_template, target_path)
             return default_template
     
     async def _get_fallback_template(self) -> str:

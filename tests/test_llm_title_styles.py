@@ -154,21 +154,24 @@ class TitleStylePromptQualityTests(unittest.TestCase):
             self.assertIn("llm_title_style", data["config"])
             self.assertTrue(data["config"]["llm_title_style"]["description"])
             self.assertTrue(data["config"]["llm_title_style"]["hint"])
-            self.assertIn("llm_group_title_styles", data["config"])
-            self.assertTrue(data["config"]["llm_group_title_styles"]["description"])
-            self.assertTrue(data["config"]["llm_group_title_styles"]["hint"])
+            self.assertIn("timer_tasks", data["config"])
+            self.assertTrue(data["config"]["timer_tasks"]["description"])
+            self.assertTrue(data["config"]["timer_tasks"]["hint"])
 
-        # 校验按群独立配置 template_list schema
-        self.assertIn("llm_group_title_styles", schema)
-        grp_schema = schema["llm_group_title_styles"]
+        # 校验融合后的统一群组独立配置与定时任务 template_list schema
+        self.assertIn("timer_tasks", schema)
+        grp_schema = schema["timer_tasks"]
         self.assertEqual(grp_schema["type"], "template_list")
-        tpl_items = grp_schema["templates"]["group_style"]["items"]
-        self.assertEqual(
-            tuple(tpl_items["title_style"]["options"]),
-            llm_analyzer.TITLE_STYLE_OPTIONS,
-        )
-        self.assertIn("target_groups", tpl_items)
-        self.assertIn("custom_prompt", tpl_items)
+        for tpl_key in ("rank_push", "all_groups_rule", "group_override"):
+            self.assertIn(tpl_key, grp_schema["templates"])
+            tpl_items = grp_schema["templates"][tpl_key]["items"]
+            self.assertEqual(
+                tuple(tpl_items["title_style"]["options"]),
+                ("follow_global",) + llm_analyzer.TITLE_STYLE_OPTIONS,
+            )
+            self.assertIn("target_groups", tpl_items)
+            self.assertEqual(tpl_items["target_groups"].get("_special"), "umo")
+            self.assertIn("custom_prompt", tpl_items)
 
 
 class TitleStyleResolutionTests(unittest.TestCase):

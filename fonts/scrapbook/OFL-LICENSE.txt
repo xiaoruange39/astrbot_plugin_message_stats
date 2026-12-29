@@ -1,0 +1,10 @@
+Bundled Open-Source Commercial-Free Handwriting Fonts for Notebook Theme (SIL Open Font License 1.1)
+====================================================================================================
+
+1. JasonHandwriting2 / 清松手写体 2 (jason-handwriting2-600.woff)
+   Copyright (c) Jason Yu Ching Sung (游清松) & Max (https://github.com/max32002/JasonHandWritingFonts)
+   Licensed under the SIL Open Font License, Version 1.1 (https://scripts.sil.org/OFL).
+
+2. Yozai Font / 悠哉字体 (yozai-500.woff) — Mainland punctuation & CJK/Kana fallback
+   Copyright (c) 2020-2025, Y.OzVox / LXGW (https://github.com/lxgw/yozai-font)
+   Licensed under the SIL Open Font License, Version 1.1 (https://scripts.sil.org/OFL).

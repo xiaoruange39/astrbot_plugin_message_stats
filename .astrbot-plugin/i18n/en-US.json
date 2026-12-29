@@ -7,7 +7,7 @@
   "config": {
     "theme": {
       "description": "Leaderboard theme",
-      "hint": "The snow (day) and snow_dark (night) themes also apply to personal stats cards."
+      "hint": "Supports cartoon, liquid_glass, snow/snow_dark, lively scrapbook/scrapbook_dark (collages top daily group stickers with torn edges), and sharp geek/geek_light telemetry themes; also applies to personal stats cards."
     },
     "auto_theme_switch": {
       "description": "Auto theme switch",
@@ -26,12 +26,24 @@
       "hint": "Disable to reduce log verbosity. Only system-level and error logs will be kept."
     },
     "count_emoji_reactions": {
-      "description": "Count emoji reactions",
-      "hint": "When enabled, QQ group message emoji reaction notices (such as OneBot/NapCat group_msg_emoji_like or reaction) are counted as messages. Disabled by default to prevent leaderboard farming (removing a reaction is never counted)."
+      "description": "Global default: count emoji reactions",
+      "hint": "When enabled, QQ group message emoji reaction notices are counted as messages; can be overridden per group in Group Rules & Scheduled Push Tasks."
     },
     "rand": {
-      "description": "Leaderboard display count",
-      "hint": "Number of users shown in the leaderboard, recommended 5-50."
+      "description": "Global default leaderboard count",
+      "hint": "Default number of users shown in the leaderboard (recommended 5-50); can be overridden per group."
+    },
+    "rank_trend_enabled": {
+      "description": "Global default: show leaderboard trends",
+      "hint": "Show period-over-period changes and recent total rank trends; can be overridden per group."
+    },
+    "rank_trend_days": {
+      "description": "Global default: total rank trend window (days)",
+      "hint": "Days used to evaluate recent activity trends on the all-time leaderboard; can be overridden per group."
+    },
+    "timer_tasks": {
+      "description": "Group Rules & Scheduled Push Tasks",
+      "hint": "Unified list combining scheduled leaderboard pushes and per-group decoupled settings (theme, display count, trend, trend days, emoji reactions, title style, and title refresh cycle). Supports one-click all-groups rules, per-group overrides, and auto-detected AstrBot group picker."
     },
     "if_send_pic": {
       "description": "Output mode",
@@ -102,8 +114,20 @@
       "hint": "Number of retries when LLM call fails."
     },
     "llm_min_daily_messages": {
-      "description": "Min daily messages",
-      "hint": "Users with daily messages below this threshold won't get titles. Set to 0 to analyze all users."
+      "description": "Min message increment for title refresh",
+      "hint": "Minimum new messages required to generate/refresh a title in a new cycle. Set to 0 to refresh anyone with at least 1 new message."
+    },
+    "llm_refresh_period": {
+      "description": "Title auto-refresh cycle",
+      "hint": "Control when titles are refreshed: Daily, Weekly (every Monday), Monthly (1st of month), or By Message Increment only."
+    },
+    "llm_cache_message_content": {
+      "description": "Cache message text for title generation",
+      "hint": "When enabled, caches recent sanitized plain-text messages per member in a bounded ring buffer so LLM generates titles based on actual chat topics and catchphrases."
+    },
+    "llm_max_cached_messages": {
+      "description": "Max cached messages per member",
+      "hint": "Maximum number of recent plain-text messages retained per member when message caching is enabled (recommended 15-50)."
     },
     "llm_enable_on_manual": {
       "description": "Manual query LLM",

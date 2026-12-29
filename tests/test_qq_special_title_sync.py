@@ -4,7 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -431,6 +431,7 @@ class TimerManagerTitleSyncIntegrationTests(unittest.TestCase):
                 # 模拟第二天该群友继续发言达到阈值、需要获取新头衔，且开启 llm_sync_qq_title
                 fake_img.write_bytes(b"PNG")
                 saved_users = asyncio.run(dm.get_group_data("1081839722"))
+                saved_users[0].llm_title_updated_date = str(date.today() - timedelta(days=1))
                 for _ in range(5):
                     saved_users[0].add_message(today)
                 asyncio.run(dm.save_group_data("1081839722", saved_users))

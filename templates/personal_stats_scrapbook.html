@@ -1,0 +1,185 @@
+{% extends 'scrapbook_base.html' %}
+{% set is_dark = data.is_dark %}
+{% set scrapbook_font_css = data.scrapbook_font_css %}
+{% set current_time = data.current_time %}
+{% block title %}个人发言手记{% endblock %}
+{% block styles %}
+    body { padding: 14px 10px 18px; }
+    #inspect-root { position: relative; }
+    .book-shell {
+        margin-left: 12px;
+        padding-right: 15px;
+        padding-bottom: 17px;
+    }
+    .page-stack-right { width: 12px; right: 4px; bottom: 14px; }
+    .page-stack-bottom { height: 13px; bottom: 4px; right: 5px; }
+    .notebook {
+        background-image:
+            linear-gradient(90deg, var(--gutter-shade) 0px, transparent 32px),
+            linear-gradient(
+                90deg,
+                transparent 68px,
+                var(--margin-rule) 68px,
+                var(--margin-rule) 69.5px,
+                transparent 69.5px,
+                transparent 73px,
+                var(--margin-rule) 73px,
+                var(--margin-rule) 74px,
+                transparent 74px
+            );
+    }
+    .wire-o-spine {
+        left: -15px;
+        top: 14px;
+        bottom: 28px;
+        width: 54px;
+    }
+    .note-head {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 20px 20px 14px 86px;
+        border-bottom: 3px double var(--header-rule);
+    }
+    .note-head > * {
+        position: relative;
+        z-index: 3;
+    }
+    .avatar-polaroid {
+        width: 56px;
+        height: 56px;
+        border-radius: 50%;
+        border: 2.5px solid var(--paper);
+        box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18);
+        overflow: hidden;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 26px;
+        color: var(--coral);
+        background: var(--paper-edge-a);
+        transform: rotate(-3deg);
+    }
+    .avatar-polaroid img { width: 100%; height: 100%; object-fit: cover; }
+    .who { flex: 1; min-width: 0; }
+    .who h2 { font-size: 24px; font-weight: 600; margin-bottom: 3px; }
+    .rank-pen {
+        text-align: right;
+        transform: rotate(3deg);
+    }
+    .rank-pen b { display: block; font-size: 26px; font-weight: 600; color: var(--coral); line-height: 1.05; }
+    .rank-pen span { font-size: 14px; color: var(--muted); }
+
+    .note-lines {
+        position: relative;
+        background-image: repeating-linear-gradient(
+            to bottom,
+            transparent 0px,
+            transparent 45px,
+            var(--ruled-line) 45px,
+            var(--ruled-line) 46px
+        );
+    }
+    .entry-line,
+    .entry-foot {
+        position: relative;
+        z-index: 3;
+    }
+    .entry-line {
+        height: 46px;
+        display: flex;
+        align-items: center;
+        padding: 4px 20px 0 86px;
+        gap: 8px;
+        font-size: 18.5px;
+    }
+    .entry-key { color: var(--muted); flex-shrink: 0; }
+    .entry-dots {
+        flex: 1;
+        min-width: 10px;
+    }
+    .entry-val { font-size: 21px; color: var(--ink); }
+    .entry-val.hero { font-size: 24px; color: var(--coral); }
+    .entry-foot {
+        height: 46px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 4px 16px 0 78px;
+        font-size: 12px;
+        white-space: nowrap;
+        color: var(--muted);
+    }
+{% endblock %}
+{% block body %}
+<div id="inspect-root">
+    <div class="book-shell">
+        <div class="book-cover-back" aria-hidden="true"></div>
+        <div class="page-stack-right" aria-hidden="true"></div>
+        <div class="page-stack-bottom" aria-hidden="true"></div>
+        {{ render_wire_o_spine() }}
+
+        <div class="notebook">
+            {% if data.bg_stickers %}
+            <div class="sticker-layer" aria-hidden="true">
+                {% for st in data.bg_stickers[:3] %}
+                <div class="sticker-scrap" style="{{ st.pos_style }} --st-size:{{ st.size }}px; transform: rotate({{ st.rotate }}deg);">
+                    <img class="cut-{{ st.cut_shape | default('trapezoid-a') }}" src="{{ st.data_uri }}" alt="">
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+
+            <header class="note-head">
+                <div class="avatar-polaroid">
+                    {% if data.avatar_url %}<img src="{{ data.avatar_url }}" alt="">
+                    {% else %}{{ data.nickname[0] if data.nickname else '?' }}{% endif %}
+                </div>
+                <div class="who">
+                    <h2 class="pen-ink ink-halo clip">{{ data.nickname }}</h2>
+                    {{ render_hand_title(data.llm_title, data.llm_color) }}
+                </div>
+                <div class="rank-pen pen-ink ink-halo">
+                    <b>#{{ data.rank }}</b>
+                    <span>群内排名</span>
+                </div>
+            </header>
+
+            <main class="note-lines">
+                <div class="entry-line pen-ink ink-halo">
+                    <span class="entry-key">✎ 累计写下</span>
+                    <span class="entry-dots"></span>
+                    <span class="entry-val hero">{{ data.total }} 句</span>
+                </div>
+                <div class="entry-line pen-ink ink-halo">
+                    <span class="entry-key">· 今日 / 昨日</span>
+                    <span class="entry-dots"></span>
+                    <span class="entry-val">{{ data.daily }} 句 / {{ data.yesterday }} 句</span>
+                </div>
+                <div class="entry-line pen-ink ink-halo">
+                    <span class="entry-key">· 本周 / 本月</span>
+                    <span class="entry-dots"></span>
+                    <span class="entry-val">{{ data.weekly }} 句 / {{ data.monthly }} 句</span>
+                </div>
+                <div class="entry-line pen-ink ink-halo">
+                    <span class="entry-key">· 活跃天数</span>
+                    <span class="entry-dots"></span>
+                    <span class="entry-val">{{ data.active_days }} 天</span>
+                </div>
+                <div class="entry-line pen-ink ink-halo">
+                    <span class="entry-key">· 最近动笔</span>
+                    <span class="entry-dots"></span>
+                    <span class="entry-val" style="font-size:20px;">{{ data.last_date or '暂无记录' }}</span>
+                </div>
+                <footer class="entry-foot pen-ink ink-halo">
+                    <span>✎ 由 AstrBot 群发言统计插件生成</span>
+                    <span>记录于 {{ current_time[:16] }}</span>
+                </footer>
+            </main>
+        </div>
+    </div>
+</div>
+{% endblock %}

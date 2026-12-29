@@ -1,16 +1,30 @@
 # 更新日志
 
-## v2.2.9 (2026-12-30)
+## v2.3.0 (2026-12-30)
 
 ### ✨ 新功能
-- **QQ 群专属头衔真实下发**：新增 `llm_sync_qq_title` 配置开关（默认关闭）。开启后，在定时推送或手动查榜通过 LLM 为群友生成新头衔时，会同步调用 OneBot v11（`aiocqhttp`，如 NapCat、Lagrange 等）的 `set_group_special_title` 接口将头衔真实下发为群友的 QQ 群专属头衔。仅在机器人为该 QQ 群**群主**时生效，非群主或非 OneBot 平台自动跳过，不影响排行榜生成与推送。
-- **多风格头衔预设与配色**：新增 `llm_title_style` 全局默认头衔风格配置，内置 **趣味综合（`default`）**、**抽象发癫（`abstract`）**、**文艺诗意（`literary`）**、**修仙武侠（`xianxia`）**、**中二幻想（`chuuni`）**、**赛博科技（`cyber`）**、**职场打工人（`workplace`）** 7 套精心调校的风格提示词与专属 `#RRGGBB` 主题色盘，并支持 **自定义提示词（`custom`）**。切换风格后下次生成会自动按新风格刷新头衔，刷新后继续复用缓存不浪费 Token。
-- **按群单独设置头衔风格**：新增 `llm_group_title_styles` 按群独立风格规则列表（可在 Web 面板为不同群聊单独配置预设风格或该群专属提示词，优先级高于全局默认风格），同时新增群内管理员指令 `设置发言榜头衔风格 [风格/跟随全局]`（别名 `设置头衔风格`）与查看指令 `发言榜头衔风格`（别名 `查看头衔风格` / `当前头衔风格`），群内修改会双向同步回 Web 面板配置。
+- **新增「活泼手记贴纸」与「极客 CLI 终端」两套主题（含深浅色）**：
+  - **活泼手记贴纸（`scrapbook` / `scrapbook_dark`）**：采用厚壳双金属线圈（Wire-O）横线笔记本排版，群友数据如日常水笔亲手写在横线上（单行呈现，无卡片框与冗余引导点线），头衔采用半透明斜头荧光笔涂抹效果；自动统计并缓存各群当日高频表情包缩略图，以大小错落、手工剪刀梯形/缺角裁剪的普通纸质贴纸形态贴于纸面，部分手写墨迹自然覆盖于贴纸之上。内置免费商用日常手写字体（`清松手写体 2` + `悠哉字体`，SIL OFL 1.1）。
+  - **极客精密 CLI（`geek` / `geek_light`）**：采用 `btop` / `tmux` / `fastfetch` 风格的紧凑终端 TUI 布局，高信息密度、严谨列对齐与分段式活跃占比进度条；内置免费商用锐利字体（`Chakra Petch` + `未来荧黑 Glow Sans SC`，SIL OFL 1.1），与手记主题一样互不被全局卡通字体覆盖。
+  - 新增管理员指令 `设置发言榜主题 [手记/极客/晴雪/... | 跟随全局]`，排行榜与个人发言统计卡片同步适配。
+- **配置按群解耦与定时推送任务融合（`timer_tasks`）**：
+  - 将排行榜视觉主题（`theme`）、显示人数（`rand`）、趋势开关（`rank_trend_enabled`）、总榜趋势天数（`rank_trend_days`）、是否计入贴表情（`count_emoji_reactions`）、头衔生成风格与专属提示词（`title_style` / `custom_prompt`）、头衔自动刷新周期（`llm_refresh_period`）全部解耦为支持按群独立设置，未覆盖项自动继承上层或全局默认设置。
+  - 将「定时推送任务」与「按群解耦设置」融合为统一的 **「群组独立配置与定时推送任务」** 全宽列表，提供 **「全部群聊 · 一次填完所有群」**、**「指定群聊 · 定时推送与独立配置」** 与 **「单个/指定群聊 · 仅独立设置（不开启定时推送）」** 三种模板，遵循 `单群独立规则 > 多群批量规则 > 全部群聊统一规则 > 全局默认` 的层叠优先级（完全向后兼容旧版配置）。
+- **自动检测 AstrBot 已存在群聊（免手敲群号）**：
+  - 目标群组（`target_groups`）与屏蔽群聊（`blocked_groups`）接入 AstrBot 原生会话选择器（`"_special": "umo"`），可在 WebUI 直接搜索并勾选已存在的群聊（显示真实群名称）。
+  - 插件启动时自动从 AstrBot `data_v4.db` 会话库及 OneBot `get_group_list` 预加载已有群聊的 `unified_msg_origin` 与群名称，新配置的推送群无需再等待群内有人发言即可直接推送。
+- **QQ 群专属头衔真实同步下发**：
+  - 新增 `llm_sync_qq_title` 开关（默认关闭）。开启后，通过 LLM 为群友生成新头衔时会同步调用 OneBot v11（`aiocqhttp`，如 NapCat、Lagrange）`set_group_special_title` 接口下发为真实的 QQ 群专属头衔（仅机器人为该 QQ 群群主时生效，非群主或非 OneBot 平台自动安全跳过）。
+- **多风格头衔预设、按天/周/月周期刷新与聊天内容分析**：
+  - 新增 `llm_title_style` 头衔风格预设，内置 **趣味综合（`default`）**、**抽象发癫（`abstract`）**、**文艺诗意（`literary`）**、**修仙武侠（`xianxia`）**、**中二幻想（`chuuni`）**、**赛博科技（`cyber`）**、**职场打工人（`workplace`）** 7 套风格提示词与 `#RRGGBB` 推荐色板，以及 **自定义提示词（`custom`）**。
+  - 新增 `llm_refresh_period` 头衔刷新周期，支持 **按天（`daily`）**、**按星期（`weekly`，周一为界）**、**按月（`monthly`，1 日为界）** 或 **仅按发言增量（`increment`）** 自动刷新，同周期内不重复消耗 Token。
+  - 新增 `llm_cache_message_content` 与 `llm_max_cached_messages` 开关：开启后在独立环形缓存中保留每人近期清洗后的纯文本发言（自动剥离链接/CQ 码并淘汰旧消息），结合群友真实聊天话题、兴趣与口头禅定制专属头衔；关闭时不记录任何聊天文本。
+- **群内独立设置管理指令扩展**：
+  - 新增 `本群发言榜设置`（别名 `发言榜本群设置` / `发言榜头衔风格`）、`设置发言榜主题`、`设置发言榜趋势`、`设置发言榜贴表情`、`设置发言榜头衔风格`、`设置发言榜头衔周期`，并升级 `设置发言榜数量` 支持单群覆盖、`跟随全局` 重置与 `全局 <值>` 修改全局默认，所有修改双向同步回 WebUI 配置。
 
 ### 🔧 技术改进
-- 新增 `utils/qq_title_helper.py`：支持结合 `unified_msg_origin` 与 `Context.get_platform_inst()` 定位对应 `aiocqhttp` 客户端（兼容多 Bot 实例与反向 WS 多连接），下发前通过 `get_group_member_info` 预检群主身份，并按 QQ 专属头衔长度上限（最多 6 个汉字 / 12 半角宽度 / 18 UTF-8 字节）安全清洗截断与限速下发。
-- 优化 `LLMAnalyzer` 用户画像数据输入：补充今日发言次数与表情包/贴图发言占比，使抽象、文艺等风格头衔更贴合群友真实水群特征。
-- 同步补齐中 / 英 / 俄三语配置国际化文案、帮助菜单卡片指令清单，并新增 `tests/test_qq_special_title_sync.py` 与 `tests/test_llm_title_styles.py` 单元测试。
+- 新增 `utils/sticker_stats_store.py`（基于内容 MD5 去重统计群聊高频表情包并异步缓存轻量缩略图）、`utils/message_content_store.py`（有界纯文本发言环形缓存）与 `utils/qq_title_helper.py`（多实例 OneBot 客户端定位、群主预检与 6 字/18 字节安全清洗限速下发）。
+- 同步更新中 / 英 / 俄三语配置国际化文案、帮助菜单卡片指令清单，并新增 `test_qq_special_title_sync.py`、`test_llm_title_styles.py`、`test_title_refresh_and_content_cache.py`、`test_new_themes_and_stickers.py`、`test_per_group_decoupled_rules.py` 等完整单元测试套件。
 
 ## v2.2.8 (2026-12-28)
 

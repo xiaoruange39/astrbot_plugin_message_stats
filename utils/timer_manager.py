@@ -32,14 +32,22 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 # PlatformAdapterType 在 astrbot.api.event.filter 中
 # 移除消息组件导入，使用MessageChain
 
-from .models import RankType, UserData, GroupInfo
+from .models import RankType, UserData, GroupInfo, GroupTitleStyleConfig
 from .data_manager import DataManager
 from .image_generator import ImageGenerator
-from .llm_analyzer import LLMAnalyzer
+from .llm_analyzer import (
+    LLMAnalyzer,
+    get_refresh_period_start_date,
+    should_refresh_user_llm_title,
+)
 from .qq_title_helper import sync_qq_group_special_titles
 from .date_utils import get_current_date, get_week_start, get_month_start
 from .exception_handlers import safe_timer_operation, safe_generation, safe_data_operation
-from .group_id_utils import get_fallback_group_name, is_placeholder_group_name
+from .group_id_utils import (
+    get_fallback_group_name,
+    is_placeholder_group_name,
+    is_valid_group_id,
+)
 
 
 class TimerTaskStatus(Enum):
@@ -479,6 +487,85 @@ class TimerManager:
             self.logger.error(f"Generation {self._generation} 定时任务未知异常: {type(e).__name__}: {e}")
             self.status = TimerTaskStatus.ERROR
     
+    def _extract_group_id_and_register_umo(self, raw_group: Any) -> Optional[str]:
+        """从群配置项（支持纯群号或 UMO 字符串）提取群组ID，并自动缓存 UMO 以支持免唤醒直接推送。"""
+        if raw_group is None:
+            return None
+        group_id_str = str(raw_group).strip()
+        if not group_id_str:
+            return None
+
+        if ":" in group_id_str:
+            parts = group_id_str.split(":")
+            if len(parts) >= 3 and any(
+                token in parts[1].lower() for token in ("friend", "private", "direct")
+            ):
+                self.logger.warning(f"跳过非群聊会话（私聊 UMO）: {group_id_str}")
+                return None
+            extracted = parts[-1].strip()
+            if not extracted or not is_valid_group_id(extracted):
+                self.logger.warning(f"跳过无效的群组 UMO: {group_id_str}")
+                return None
+            self.group_unified_msg_origins.setdefault(extracted, group_id_str)
+            self.group_unified_msg_origins.setdefault(group_id_str, group_id_str)
+            if self.push_service:
+                self.push_service.group_unified_msg_origins.setdefault(extracted, group_id_str)
+                self.push_service.group_unified_msg_origins.setdefault(group_id_str, group_id_str)
+            return extracted
+
+        if not is_valid_group_id(group_id_str):
+            self.logger.warning(f"跳过无效的群组ID格式: {raw_group}")
+            return None
+        return group_id_str
+
+    async def _resolve_task_target_groups(self, config, task_config=None) -> List[str]:
+        """解析某条推送任务的实际目标群组ID列表（支持全群规则、UMO 选择器格式及屏蔽群过滤）。"""
+        blocked_keys = set()
+        for bg in getattr(config, "blocked_groups", None) or []:
+            blocked_keys |= GroupTitleStyleConfig.extract_group_match_keys(bg)
+
+        is_all = False
+        if task_config is not None:
+            if hasattr(task_config, "is_all_groups_rule"):
+                is_all = bool(task_config.is_all_groups_rule())
+            else:
+                is_all = bool(getattr(task_config, "apply_to_all_groups", False))
+
+        raw_candidates: List[Any] = []
+        if is_all:
+            try:
+                raw_candidates.extend(await self.data_manager.get_all_groups())
+            except Exception as e:
+                self.logger.warning(f"读取已统计群组列表失败: {e}")
+            for key, umo_val in list(self.group_unified_msg_origins.items()):
+                umo_str = str(umo_val or "")
+                if ":group" in umo_str.lower():
+                    raw_candidates.append(umo_str)
+                elif ":" not in str(key):
+                    raw_candidates.append(key)
+        else:
+            raw_candidates = list(
+                (getattr(task_config, "target_groups", None) if task_config else None)
+                or getattr(config, "timer_target_groups", [])
+                or []
+            )
+
+        resolved: List[str] = []
+        seen = set()
+        for raw_item in raw_candidates:
+            actual_gid = self._extract_group_id_and_register_umo(raw_item)
+            if not actual_gid or actual_gid in seen:
+                continue
+            item_keys = GroupTitleStyleConfig.extract_group_match_keys(
+                actual_gid
+            ) | GroupTitleStyleConfig.extract_group_match_keys(raw_item)
+            if blocked_keys and (item_keys & blocked_keys):
+                self.logger.info(f"跳过已屏蔽群聊的定时推送: {actual_gid}")
+                continue
+            seen.add(actual_gid)
+            resolved.append(actual_gid)
+        return resolved
+
     @safe_timer_operation(default_return=False)
     async def _execute_push_task(self, config, task_config=None) -> bool:
         """执行推送任务
@@ -490,51 +577,26 @@ class TimerManager:
             bool: 推送是否成功
         """
         task_config = task_config or self._get_primary_timer_task(config)
-        target_groups = task_config.target_groups if task_config else config.timer_target_groups
+        target_groups = await self._resolve_task_target_groups(config, task_config)
         rank_type_value = task_config.rank_type if task_config else config.timer_rank_type
         success_count = 0
         total_count = len(target_groups)
 
+        if total_count == 0:
+            self.logger.warning("当前定时推送任务未匹配到任何有效目标群组")
+            return False
+
         self.logger.info(f"开始推送到 {total_count} 个群组")
         
         # 遍历所有目标群组
-        for group_id in target_groups:
-            # 验证群组ID格式 - 确保是字符串类型
-            if not isinstance(group_id, str):
-                self.logger.warning(f"跳过无效的群组ID类型: {type(group_id)}")
-                continue
-            
-            group_id_str = str(group_id).strip()
-            if not group_id_str:
-                self.logger.warning(f"跳过空的群组ID")
-                continue
-            
-            # timer_target_groups 可能存储的是：
-            #   1. 群组ID（如 -1003715592711 或 1081839722）
-            #   2. unified_msg_origin 字符串（如 Amy:GroupMessage:1081839722）
-            # 如果是 unified_msg_origin 格式，尝试提取其中的群组ID
-            actual_group_id = group_id_str
-            if ':' in group_id_str:
-                try:
-                    extracted = group_id_str.rsplit(':', 1)[-1]
-                    if extracted.lstrip('-').isdigit():
-                        actual_group_id = extracted
-                        self.logger.debug(f"从 unified_msg_origin 中提取群组ID: {group_id_str} -> {actual_group_id}")
-                except (AttributeError, IndexError, ValueError):
-                    pass
-            
-            # 验证是否为有效的数字ID（支持负数）
-            if not actual_group_id.lstrip('-').isdigit():
-                self.logger.warning(f"跳过无效的群组ID格式: {group_id}")
-                continue
-            
+        for actual_group_id in target_groups:
             # 推送到指定群组
             success = await self._push_to_group(actual_group_id, config, rank_type_value)
             if success:
                 success_count += 1
-                self.logger.info(f"✅ 群组 {group_id} 推送成功")
+                self.logger.info(f"✅ 群组 {actual_group_id} 推送成功")
             else:
-                self.logger.warning(f"❌ 群组 {group_id} 推送失败")
+                self.logger.warning(f"❌ 群组 {actual_group_id} 推送失败")
         
         # 记录推送结果
         if success_count == total_count:
@@ -677,23 +739,30 @@ class TimerManager:
         await self._ensure_nicknames_for_push(group_id, group_data)
 
         
+        # 解析当前群组的独立解耦配置（主题、人数、趋势、趋势天数、头衔风格、头衔刷新周期等）
+        group_umo = self.group_unified_msg_origins.get(str(group_id), "")
+        effective_config = (
+            config.resolve_for_group(group_id, group_umo)
+            if hasattr(config, "resolve_for_group")
+            else config
+        )
+
         # 如果启用了 LLM 头衔分析，先调用 LLM 生成头衔
         token_usage_info = None
         titles_map = None
-        if config.llm_enabled:
+        if effective_config.llm_enabled:
             try:
                 # 使用 AstrBot 内部 Provider 系统调用 LLM（优先匹配该群独立头衔风格配置）
-                provider_id = getattr(config, 'llm_provider_id', '')
-                group_umo = self.group_unified_msg_origins.get(str(group_id), "")
-                if hasattr(config, 'resolve_group_llm_prompt_config'):
-                    title_style, system_prompt = config.resolve_group_llm_prompt_config(
+                provider_id = getattr(effective_config, 'llm_provider_id', '')
+                if hasattr(effective_config, 'resolve_group_llm_prompt_config'):
+                    title_style, system_prompt = effective_config.resolve_group_llm_prompt_config(
                         group_id, group_umo
                     )
                 else:
-                    title_style = getattr(config, 'llm_title_style', 'default')
-                    system_prompt = getattr(config, 'llm_system_prompt', '')
-                max_retries = getattr(config, 'llm_max_retries', 2)
-                min_daily = getattr(config, 'llm_min_daily_messages', 0)
+                    title_style = getattr(effective_config, 'llm_title_style', 'default')
+                    system_prompt = getattr(effective_config, 'llm_system_prompt', '')
+                max_retries = getattr(effective_config, 'llm_max_retries', 2)
+                min_daily = getattr(effective_config, 'llm_min_daily_messages', 0)
                 
                 llm_analyzer = LLMAnalyzer(
                     context=self.context,
@@ -703,45 +772,48 @@ class TimerManager:
                     title_style=title_style,
                 )
                 
-                # 修复：llm_title 可能存为空字符串 ""（旧数据污染），统一视为无头衔处理
-                # 无头衔用户或已切换头衔风格的用户也需要满足 min_daily_messages 才触发 LLM
+                # 按该群配置的刷新周期（daily/weekly/monthly/increment）与风格签名筛选需要生成头衔的用户
                 users_need_llm = []
                 users_with_title = []
-                min_daily_msgs = getattr(config, 'llm_min_daily_messages', 0)
+                min_daily_msgs = getattr(effective_config, 'llm_min_daily_messages', 0)
+                refresh_period = getattr(effective_config, 'llm_refresh_period', 'daily')
                 current_style_sig = llm_analyzer.style_signature
+                today_date = date.today()
                 for u in group_data:
                     if u.message_count <= 0:
                         continue
-                    # 判断是否有有效头衔（兼容空字符串脏数据）
-                    has_title = bool(u.llm_title and u.llm_title.strip())
-                    style_changed = has_title and (u.llm_title_style or "default") != current_style_sig
-                    
-                    if not has_title or style_changed:
-                        # 无头衔或风格已变更：满足阈值时触发 LLM 生成对应风格头衔
-                        if min_daily_msgs > 0 and u.message_count < min_daily_msgs:
-                            users_with_title.append(u)
-                            continue
-                        users_need_llm.append(u)
-                    elif u.llm_title_message_count == 0:
-                        if min_daily_msgs > 0 and u.message_count >= min_daily_msgs:
-                            users_need_llm.append(u)
-                        else:
-                            users_with_title.append(u)
-                    elif min_daily_msgs > 0 and (u.message_count - u.llm_title_message_count) >= min_daily_msgs:
+                    if should_refresh_user_llm_title(
+                        u,
+                        current_style_sig=current_style_sig,
+                        refresh_period=refresh_period,
+                        min_messages_threshold=min_daily_msgs,
+                        today=today_date,
+                    ):
                         users_need_llm.append(u)
                     else:
                         users_with_title.append(u)
 
                 if users_with_title:
-                    self.logger.info(f"跳过 {len(users_with_title)} 个增量不足的用户，保留现有头衔")
+                    self.logger.info(f"跳过 {len(users_with_title)} 个本周期内已生成或未达条件的用户，保留现有头衔")
                 
                 titles = None
                 token_usage = None
                 if users_need_llm:
-                    self.logger.info(f"为 {len(users_need_llm)} 个无头衔用户调用LLM生成头衔")
+                    self.logger.info(f"为 {len(users_need_llm)} 个用户调用LLM生成/刷新头衔（周期={refresh_period}）")
                     grp_name = await self._get_group_name(group_id)
+                    cached_messages = None
+                    if getattr(effective_config, "llm_cache_message_content", False) and hasattr(
+                        self.data_manager, "get_group_message_contents"
+                    ):
+                        cached_messages = await self.data_manager.get_group_message_contents(
+                            group_id,
+                            max_per_user=getattr(effective_config, "llm_max_cached_messages", 30),
+                            since_date=get_refresh_period_start_date(refresh_period, today_date),
+                        )
                     titles, token_usage = await llm_analyzer.analyze_users(
-                        users_need_llm, grp_name, min_daily_messages=min_daily
+                        users_need_llm,
+                        grp_name,
+                        user_messages=cached_messages,
                     )
                 
                 if token_usage and token_usage.get("total_tokens", 0) > 0:
@@ -758,6 +830,7 @@ class TimerManager:
                 
                 if titles:
                     self.logger.info(f"✅ LLM头衔生成成功: 为 {len(titles)} 个新用户生成了头衔")
+                    today_iso = str(today_date)
                     for user in group_data:
                         if user.user_id in titles:
                             info = titles[user.user_id]
@@ -770,6 +843,7 @@ class TimerManager:
                                 user.llm_title_color = title_color
                                 user.llm_title_message_count = user.message_count
                                 user.llm_title_style = current_style_sig
+                                user.llm_title_updated_date = today_iso
                             else:
                                 title_text = info
                                 user.display_title = title_text
@@ -778,6 +852,7 @@ class TimerManager:
                                 user.llm_title_color = None
                                 user.llm_title_message_count = user.message_count
                                 user.llm_title_style = current_style_sig
+                                user.llm_title_updated_date = today_iso
                             titles_map[user.user_id] = {
                                 "title": user.llm_title,
                                 "color": user.llm_title_color or "#7C3AED"
@@ -787,13 +862,13 @@ class TimerManager:
                     self.logger.info("定时推送头衔数据已持久化保存到文件")
 
                     # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（仅机器人为 QQ 群主时生效）
-                    if getattr(config, "llm_sync_qq_title", False):
+                    if getattr(effective_config, "llm_sync_qq_title", False):
                         await sync_qq_group_special_titles(
                             context=self.context,
                             group_id=group_id,
                             titles=titles,
-                            unified_msg_origin=self.group_unified_msg_origins.get(str(group_id), ""),
-                            blocked_users=getattr(config, "blocked_users", None),
+                            unified_msg_origin=group_umo,
+                            blocked_users=getattr(effective_config, "blocked_users", None),
                         )
                 else:
                     self.logger.info(f"所有用户已有持久化头衔，无需LLM分析，使用已有头衔")
@@ -803,7 +878,7 @@ class TimerManager:
 
         
         # 根据排行榜类型筛选数据
-        rank_type = self._parse_rank_type(rank_type_value or config.timer_rank_type)
+        rank_type = self._parse_rank_type(rank_type_value or effective_config.timer_rank_type)
         effective_rank_type = rank_type
         rank_title = self._generate_title(rank_type)
         filtered_data = await self._filter_data_by_rank_type(group_data, rank_type)
@@ -830,10 +905,10 @@ class TimerManager:
 
         # 排序数据
         filtered_data.sort(key=lambda x: x[1], reverse=True)
-        self._apply_rank_trend_labels(group_data, filtered_data, effective_rank_type, config)
+        self._apply_rank_trend_labels(group_data, filtered_data, effective_rank_type, effective_config)
 
-        # 限制数量
-        limited_data = filtered_data[:config.rand]
+        # 限制数量（使用该群解耦后的显示人数）
+        limited_data = filtered_data[:effective_config.rand]
         users_for_rank = []
         
         # 为用户数据设置display_total属性，确保图片生成器使用正确的数据
@@ -854,7 +929,7 @@ class TimerManager:
         title = rank_title
         
         # 定时推送只发送图片版本
-        image_path = await self._generate_rank_image(users_for_rank, group_info, title, config, token_usage_info)
+        image_path = await self._generate_rank_image(users_for_rank, group_info, title, effective_config, token_usage_info)
         if not image_path:
             self.logger.warning(f"群组 {group_id} 图片生成失败")
             return False
@@ -913,13 +988,21 @@ class TimerManager:
             return None
     
     def _format_timer_task_label(self, task) -> str:
-        template_key = getattr(task, '__template_key', 'rank_push')
+        template_key = getattr(task, 'template_key', getattr(task, '__template_key', 'rank_push'))
+        rule_name = str(getattr(task, 'rule_name', '') or '').strip()
         push_time = getattr(task, 'push_time', '09:00')
         rank_type = getattr(task, 'rank_type', 'daily')
+        is_all = (
+            task.is_all_groups_rule()
+            if hasattr(task, 'is_all_groups_rule')
+            else bool(getattr(task, 'apply_to_all_groups', False))
+        )
         groups = getattr(task, 'target_groups', []) or []
+        group_desc = "ALL" if is_all else str(len(groups))
         next_time = getattr(task, '_next_push_time', None)
         next_text = next_time.strftime('%Y-%m-%d %H:%M:%S') if next_time else '未计算'
-        return f"{template_key} time={push_time} rank={rank_type} groups={len(groups)} next={next_text}"
+        name_part = f"({rule_name})" if rule_name else ""
+        return f"{template_key}{name_part} time={push_time} rank={rank_type} groups={group_desc} next={next_text}"
 
     def _format_timer_task_times(self, tasks) -> str:
         return "; ".join(self._format_timer_task_label(task) for task in tasks) or "无"
@@ -935,7 +1018,11 @@ class TimerManager:
     def _get_enabled_timer_tasks(self, config) -> List[Any]:
         tasks = getattr(config, 'timer_tasks', None)
         if isinstance(tasks, list) and tasks:
-            return [task for task in tasks if getattr(task, 'enabled', False)]
+            return [
+                task
+                for task in tasks
+                if getattr(task, 'enabled', False) and getattr(task, 'push_enabled', True)
+            ]
         if getattr(config, 'timer_enabled', False):
             return [self._get_primary_timer_task(config)]
         return []
@@ -943,8 +1030,15 @@ class TimerManager:
     def _get_primary_timer_task(self, config):
         tasks = getattr(config, 'timer_tasks', None)
         if isinstance(tasks, list) and tasks:
-            enabled_tasks = [task for task in tasks if getattr(task, 'enabled', False)]
-            return enabled_tasks[0] if enabled_tasks else tasks[0]
+            enabled_push = [
+                task
+                for task in tasks
+                if getattr(task, 'enabled', False) and getattr(task, 'push_enabled', True)
+            ]
+            if enabled_push:
+                return enabled_push[0]
+            push_tasks = [task for task in tasks if getattr(task, 'push_enabled', True)]
+            return push_tasks[0] if push_tasks else tasks[0]
 
         class LegacyTimerTask:
             pass
@@ -952,6 +1046,8 @@ class TimerManager:
         task = LegacyTimerTask()
         task.__template_key = 'rank_push'
         task.enabled = getattr(config, 'timer_enabled', False)
+        task.push_enabled = True
+        task.apply_to_all_groups = False
         task.push_time = getattr(config, 'timer_push_time', '09:00')
         task.target_groups = getattr(config, 'timer_target_groups', [])
         task.rank_type = getattr(config, 'timer_rank_type', 'daily')
@@ -979,8 +1075,13 @@ class TimerManager:
                 if not self._validate_time_format(task.push_time):
                     self.logger.error(f"无效的推送时间格式: {task.push_time}")
                     return False
-                if not task.target_groups:
-                    self.logger.error("未配置目标群组")
+                is_all = (
+                    task.is_all_groups_rule()
+                    if hasattr(task, 'is_all_groups_rule')
+                    else bool(getattr(task, 'apply_to_all_groups', False))
+                )
+                if not is_all and not task.target_groups:
+                    self.logger.error("未配置目标群组（请勾选目标群聊或开启应用到全部群聊）")
                     return False
                 try:
                     self._parse_rank_type(task.rank_type)
@@ -1505,22 +1606,15 @@ class TimerManager:
             
             if group_id:
                 # 推送到指定群组
-                return await self._push_to_group(group_id, config)
+                actual_gid = self._extract_group_id_and_register_umo(group_id) or str(group_id)
+                return await self._push_to_group(actual_gid, config)
             else:
-                # 推送到所有配置群组
+                # 推送到所有已启用定时推送任务的群组（兼容全群规则与指定群规则）
                 success_count = 0
                 seen_pushes = set()
                 for task_config in self._get_enabled_timer_tasks(config):
-                    for target_group in task_config.target_groups:
-                        group_id_str = str(target_group).strip()
-                        actual_group_id = group_id_str
-                        if ':' in group_id_str:
-                            try:
-                                extracted = group_id_str.rsplit(':', 1)[-1]
-                                if extracted.lstrip('-').isdigit():
-                                    actual_group_id = extracted
-                            except (AttributeError, IndexError, ValueError):
-                                pass
+                    resolved_groups = await self._resolve_task_target_groups(config, task_config)
+                    for actual_group_id in resolved_groups:
                         push_key = (actual_group_id, task_config.rank_type)
                         if push_key in seen_pushes:
                             continue

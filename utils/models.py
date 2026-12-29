@@ -8,6 +8,7 @@
 - date_utils: 日期时间处理工具
 """
 
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime, date
 from typing import List, Optional, Dict, Any, Tuple
@@ -47,16 +48,38 @@ class RankType(Enum):
 
 @dataclass
 class TimerTaskConfig:
+    """统一的群组规则与定时推送任务配置（融合按群解耦设置与定时榜单推送）。"""
+
+    FOLLOW_GLOBAL = "follow_global"
+    _FOLLOW_GLOBAL_ALIASES = frozenset(
+        {"", "follow_global", "global", "default_global", "跟随全局", "跟随全局默认"}
+    )
+    _WILDCARD_GROUP_TOKENS = frozenset({"*", "all", "全部", "所有群", "全部群聊"})
+
     __template_key: str = "rank_push"
+    rule_name: str = ""
     enabled: bool = True
-    push_time: str = "09:00"
+    apply_to_all_groups: bool = False
     target_groups: List[str] = field(default_factory=list)
+    push_enabled: bool = True
+    push_time: str = "09:00"
     rank_type: str = "daily"
+    # 按群解耦覆盖项（默认 follow_global / 0 表示继承上层或全局默认设置）
+    theme: str = "follow_global"
+    rand: int = 0
+    rank_trend_enabled: str = "follow_global"
+    rank_trend_days: int = 0
+    count_emoji_reactions: str = "follow_global"
+    title_style: str = "follow_global"
+    custom_prompt: str = ""
+    llm_refresh_period: str = "follow_global"
 
     @staticmethod
     def dedupe_groups(groups: Any) -> List[str]:
         seen = set()
         deduped = []
+        if isinstance(groups, (str, int)):
+            groups = [str(groups)]
         if not isinstance(groups, list):
             return deduped
         for group in groups:
@@ -67,16 +90,122 @@ class TimerTaskConfig:
         return deduped
 
     @classmethod
+    def normalize_optional_choice(cls, value: Any) -> str:
+        text = str(value if value is not None else "").strip()
+        if text.lower() in cls._FOLLOW_GLOBAL_ALIASES or text in cls._FOLLOW_GLOBAL_ALIASES:
+            return cls.FOLLOW_GLOBAL
+        return text
+
+    @classmethod
+    def normalize_tri_state_bool(cls, value: Any) -> str:
+        if value is None:
+            return cls.FOLLOW_GLOBAL
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        text = str(value).strip()
+        low = text.lower()
+        if low in cls._FOLLOW_GLOBAL_ALIASES or text in cls._FOLLOW_GLOBAL_ALIASES:
+            return cls.FOLLOW_GLOBAL
+        if low in {"true", "1", "yes", "on"} or text in {"开", "开启", "是", "启用", "计入", "开启趋势显示", "计入发言次数"}:
+            return "true"
+        if low in {"false", "0", "no", "off"} or text in {"关", "关闭", "否", "禁用", "不计入", "关闭趋势显示", "不计入发言次数"}:
+            return "false"
+        return cls.FOLLOW_GLOBAL
+
+    @staticmethod
+    def normalize_optional_int(value: Any, min_val: int, max_val: int) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return 0
+        if parsed <= 0:
+            return 0
+        return max(min_val, min(max_val, parsed))
+
+    @property
+    def template_key(self) -> str:
+        return self.__template_key
+
+    def is_all_groups_rule(self) -> bool:
+        """判断当前规则是否面向全部群聊生效。"""
+        if self.apply_to_all_groups:
+            return True
+        return any(
+            str(g).strip().lower() in self._WILDCARD_GROUP_TOKENS
+            or str(g).strip() in self._WILDCARD_GROUP_TOKENS
+            for g in self.target_groups
+        )
+
+    def matches_group(self, group_id: Any, unified_msg_origin: Any = "") -> bool:
+        """判断当前规则是否已启用且命中指定群组（兼容纯群号、UMO 与全群规则）。"""
+        if not self.enabled:
+            return False
+        if self.is_all_groups_rule():
+            return True
+        if not self.target_groups:
+            return False
+        query_keys = GroupTitleStyleConfig.extract_group_match_keys(
+            group_id
+        ) | GroupTitleStyleConfig.extract_group_match_keys(unified_msg_origin)
+        if not query_keys:
+            return False
+        for target in self.target_groups:
+            if query_keys & GroupTitleStyleConfig.extract_group_match_keys(target):
+                return True
+        return False
+
+    def has_custom_overrides(self) -> bool:
+        """判断此规则是否包含任何非默认的群解耦配置项。"""
+        return bool(
+            self.theme != self.FOLLOW_GLOBAL
+            or self.rand > 0
+            or self.rank_trend_enabled != self.FOLLOW_GLOBAL
+            or self.rank_trend_days > 0
+            or self.count_emoji_reactions != self.FOLLOW_GLOBAL
+            or self.title_style != self.FOLLOW_GLOBAL
+            or self.llm_refresh_period != self.FOLLOW_GLOBAL
+            or self.custom_prompt.strip()
+        )
+
+    @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'TimerTaskConfig':
         task = cls()
         if not isinstance(data, dict):
             return task
-        task.__template_key = str(data.get("__template_key", "rank_push"))
+        template_key = str(data.get("__template_key", "rank_push") or "rank_push").strip() or "rank_push"
+        task.__template_key = template_key
+        task.rule_name = str(data.get("rule_name", "") or "").strip()
         task.enabled = bool(data.get("enabled", True))
-        task.push_time = str(data.get("push_time", data.get("timer_push_time", "09:00")))
-        groups = data.get("target_groups", data.get("timer_target_groups", []))
+        if "apply_to_all_groups" in data:
+            task.apply_to_all_groups = bool(data.get("apply_to_all_groups"))
+        else:
+            task.apply_to_all_groups = template_key == "all_groups_rule"
+
+        groups = data.get("target_groups", data.get("timer_target_groups", data.get("group_ids", [])))
         task.target_groups = cls.dedupe_groups(groups)
+
+        if "push_enabled" in data:
+            task.push_enabled = bool(data.get("push_enabled"))
+        else:
+            task.push_enabled = template_key not in {"group_override", "group_style"}
+
+        task.push_time = str(data.get("push_time", data.get("timer_push_time", "09:00")) or "09:00")
         task.rank_type = cls.normalize_rank_type(data.get("rank_type", data.get("timer_rank_type", "daily")))
+
+        task.theme = cls.normalize_optional_choice(data.get("theme", cls.FOLLOW_GLOBAL))
+        task.rand = cls.normalize_optional_int(data.get("rand", 0), 1, 100)
+        task.rank_trend_enabled = cls.normalize_tri_state_bool(
+            data.get("rank_trend_enabled", cls.FOLLOW_GLOBAL)
+        )
+        task.rank_trend_days = cls.normalize_optional_int(data.get("rank_trend_days", 0), 2, 30)
+        task.count_emoji_reactions = cls.normalize_tri_state_bool(
+            data.get("count_emoji_reactions", cls.FOLLOW_GLOBAL)
+        )
+        task.title_style = cls.normalize_optional_choice(data.get("title_style", cls.FOLLOW_GLOBAL))
+        task.custom_prompt = str(data.get("custom_prompt", "") or "")
+        task.llm_refresh_period = cls.normalize_optional_choice(
+            data.get("llm_refresh_period", cls.FOLLOW_GLOBAL)
+        )
         return task
 
     @staticmethod
@@ -108,10 +237,21 @@ class TimerTaskConfig:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "__template_key": self.__template_key,
+            "rule_name": self.rule_name,
             "enabled": self.enabled,
-            "push_time": self.push_time,
+            "apply_to_all_groups": self.apply_to_all_groups,
             "target_groups": self.target_groups,
-            "rank_type": self.rank_type
+            "push_enabled": self.push_enabled,
+            "push_time": self.push_time,
+            "rank_type": self.rank_type,
+            "theme": self.theme,
+            "rand": self.rand,
+            "rank_trend_enabled": self.rank_trend_enabled,
+            "rank_trend_days": self.rank_trend_days,
+            "count_emoji_reactions": self.count_emoji_reactions,
+            "title_style": self.title_style,
+            "custom_prompt": self.custom_prompt,
+            "llm_refresh_period": self.llm_refresh_period,
         }
 
 
@@ -351,6 +491,8 @@ class UserData:
     llm_title_message_count: int = 0
     # LLM 生成头衔时对应的风格签名（持久化到文件），切换风格后自动刷新头衔
     llm_title_style: Optional[str] = None
+    # LLM 最近一次生成头衔的日期字符串 YYYY-MM-DD（持久化到文件），用于按天/周/月周期刷新判断
+    llm_title_updated_date: Optional[str] = None
     # display_title / display_title_color 为运行时属性，从 llm_title / llm_title_color 映射而来
     # 兼容旧代码逻辑，用于图片生成等场景
     display_title: Optional[str] = None
@@ -486,6 +628,8 @@ class UserData:
             result["llm_title_message_count"] = self.llm_title_message_count
         if self.llm_title_style:
             result["llm_title_style"] = self.llm_title_style
+        if self.llm_title_updated_date:
+            result["llm_title_updated_date"] = self.llm_title_updated_date
         return result
 
     
@@ -553,6 +697,8 @@ class UserData:
             user_data.llm_title_message_count = data["llm_title_message_count"]
         if "llm_title_style" in data:
             user_data.llm_title_style = data["llm_title_style"]
+        if "llm_title_updated_date" in data:
+            user_data.llm_title_updated_date = data["llm_title_updated_date"]
 
         return user_data
 
@@ -632,6 +778,9 @@ class PluginConfig:
         self.llm_system_prompt = ""
         self.llm_max_retries = 2
         self.llm_min_daily_messages = 0
+        self.llm_refresh_period = "daily"
+        self.llm_cache_message_content = False
+        self.llm_max_cached_messages = 30
         self.llm_enable_on_manual = False
         self.llm_sync_qq_title = False
         # Telegram Bot Token（用于获取TG用户头像）
@@ -644,16 +793,29 @@ class PluginConfig:
         self.llm_prompt_version = ""
 
     def get_primary_timer_task(self) -> TimerTaskConfig:
-        enabled_tasks = [task for task in self.timer_tasks if task.enabled]
-        if enabled_tasks:
-            return enabled_tasks[0]
-        if self.timer_tasks:
-            return self.timer_tasks[0]
-        task = TimerTaskConfig(
-            enabled=self.timer_enabled,
-            push_time=self.timer_push_time,
-            target_groups=list(self.timer_target_groups),
-            rank_type=TimerTaskConfig.normalize_rank_type(self.timer_rank_type)
+        enabled_push_tasks = [
+            task for task in self.timer_tasks if task.enabled and getattr(task, "push_enabled", True)
+        ]
+        if enabled_push_tasks:
+            return enabled_push_tasks[0]
+        push_tasks = [
+            task
+            for task in self.timer_tasks
+            if getattr(task, "push_enabled", True)
+            or getattr(task, "template_key", getattr(task, "__template_key", "rank_push"))
+            in ("rank_push", "all_groups_rule")
+        ]
+        if push_tasks:
+            return push_tasks[0]
+        task = TimerTaskConfig.from_dict(
+            {
+                "__template_key": "rank_push",
+                "enabled": self.timer_enabled,
+                "push_enabled": True,
+                "push_time": self.timer_push_time,
+                "target_groups": list(self.timer_target_groups),
+                "rank_type": TimerTaskConfig.normalize_rank_type(self.timer_rank_type),
+            }
         )
         self.timer_tasks.append(task)
         return task
@@ -661,12 +823,17 @@ class PluginConfig:
     def sync_primary_timer_task(self):
         task = self.get_primary_timer_task()
         task.enabled = self.timer_enabled
+        task.push_enabled = True
         task.push_time = self.timer_push_time
         task.target_groups = TimerTaskConfig.dedupe_groups(self.timer_target_groups)
         task.rank_type = TimerTaskConfig.normalize_rank_type(self.timer_rank_type)
-        enabled_tasks = [timer_task for timer_task in self.timer_tasks if timer_task.enabled]
-        self.timer_enabled = bool(enabled_tasks)
-        primary_task = enabled_tasks[0] if enabled_tasks else task
+        enabled_push_tasks = [
+            timer_task
+            for timer_task in self.timer_tasks
+            if timer_task.enabled and getattr(timer_task, "push_enabled", True)
+        ]
+        self.timer_enabled = bool(enabled_push_tasks)
+        primary_task = enabled_push_tasks[0] if enabled_push_tasks else task
         self.timer_push_time = primary_task.push_time
         self.timer_target_groups = primary_task.target_groups
         self.timer_rank_type = primary_task.rank_type
@@ -722,6 +889,9 @@ class PluginConfig:
             "llm_system_prompt": self.llm_system_prompt,
             "llm_max_retries": self.llm_max_retries,
             "llm_min_daily_messages": self.llm_min_daily_messages,
+            "llm_refresh_period": self.llm_refresh_period,
+            "llm_cache_message_content": self.llm_cache_message_content,
+            "llm_max_cached_messages": self.llm_max_cached_messages,
             "llm_enable_on_manual": self.llm_enable_on_manual,
             "llm_sync_qq_title": self.llm_sync_qq_title,
             "llm_prompt_version": self.llm_prompt_version,
@@ -809,9 +979,18 @@ class PluginConfig:
                 "rank_type": TimerTaskConfig.normalize_rank_type(data.get("timer_rank_type", "daily"))
             })]
 
-        enabled_tasks = [task for task in config.timer_tasks if task.enabled]
-        primary_task = enabled_tasks[0] if enabled_tasks else (config.timer_tasks[0] if config.timer_tasks else None)
-        config.timer_enabled = bool(enabled_tasks)
+        enabled_push_tasks = [
+            task for task in config.timer_tasks if task.enabled and getattr(task, "push_enabled", True)
+        ]
+        any_push_tasks = [
+            task for task in config.timer_tasks if getattr(task, "push_enabled", True)
+        ]
+        primary_task = (
+            enabled_push_tasks[0]
+            if enabled_push_tasks
+            else (any_push_tasks[0] if any_push_tasks else None)
+        )
+        config.timer_enabled = bool(enabled_push_tasks)
         if primary_task:
             config.timer_push_time = primary_task.push_time
             config.timer_target_groups = TimerTaskConfig.dedupe_groups(primary_task.target_groups)
@@ -839,6 +1018,12 @@ class PluginConfig:
         config.llm_system_prompt = data.get("llm_system_prompt", "")
         config.llm_max_retries = data.get("llm_max_retries", 2)
         config.llm_min_daily_messages = data.get("llm_min_daily_messages", 0)
+        config.llm_refresh_period = str(data.get("llm_refresh_period", "daily") or "daily").strip() or "daily"
+        config.llm_cache_message_content = bool(data.get("llm_cache_message_content", False))
+        try:
+            config.llm_max_cached_messages = max(5, min(100, int(data.get("llm_max_cached_messages", 30))))
+        except (TypeError, ValueError):
+            config.llm_max_cached_messages = 30
         config.llm_enable_on_manual = data.get("llm_enable_on_manual", False)
         config.llm_sync_qq_title = bool(data.get("llm_sync_qq_title", False))
         config.llm_prompt_version = data.get("llm_prompt_version", "")
@@ -849,12 +1034,172 @@ class PluginConfig:
         
         return config
 
+    @staticmethod
+    def _apply_task_overrides(
+        target_cfg: 'PluginConfig',
+        task: TimerTaskConfig,
+        global_prompt: str,
+    ) -> None:
+        """将单条群组规则中的非 follow_global 设置叠加到目标配置副本上。"""
+        follow = TimerTaskConfig.FOLLOW_GLOBAL
+
+        if task.theme and task.theme != follow:
+            target_cfg.theme = task.theme
+
+        if isinstance(task.rand, int) and task.rand > 0:
+            target_cfg.rand = max(1, min(100, int(task.rand)))
+
+        if task.rank_trend_enabled in ("true", "false"):
+            target_cfg.rank_trend_enabled = task.rank_trend_enabled == "true"
+
+        if isinstance(task.rank_trend_days, int) and task.rank_trend_days > 0:
+            target_cfg.rank_trend_days = max(2, min(30, int(task.rank_trend_days)))
+
+        if task.count_emoji_reactions in ("true", "false"):
+            target_cfg.count_emoji_reactions = task.count_emoji_reactions == "true"
+
+        if task.title_style and task.title_style != follow:
+            raw_style = str(task.title_style).strip()
+            if raw_style.lower() in {"custom", "自定义", "自定义提示词"}:
+                target_cfg.llm_title_style = "custom"
+                target_cfg.llm_system_prompt = task.custom_prompt.strip() or global_prompt
+            else:
+                target_cfg.llm_title_style = raw_style or "default"
+                target_cfg.llm_system_prompt = ""
+
+        if task.llm_refresh_period and task.llm_refresh_period != follow:
+            period_map = {
+                "daily": "daily",
+                "天": "daily",
+                "每日": "daily",
+                "按天": "daily",
+                "weekly": "weekly",
+                "week": "weekly",
+                "周": "weekly",
+                "星期": "weekly",
+                "每周": "weekly",
+                "按星期": "weekly",
+                "monthly": "monthly",
+                "month": "monthly",
+                "月": "monthly",
+                "每月": "monthly",
+                "按月": "monthly",
+                "increment": "increment",
+                "增量": "increment",
+                "按增量": "increment",
+            }
+            raw_period = str(task.llm_refresh_period).strip()
+            target_cfg.llm_refresh_period = period_map.get(
+                raw_period.lower(), period_map.get(raw_period, raw_period)
+            )
+
+    def _iter_ordered_matching_tasks(
+        self,
+        group_id: Any,
+        unified_msg_origin: Any = "",
+    ) -> List[Tuple[str, TimerTaskConfig]]:
+        """按优先级从低到高返回命中指定群组的启用规则：
+        全部群规则 < 多群批量规则 < 单群独立规则（同级内后添加的规则覆盖先添加的规则）。
+        """
+        has_group_query = bool(
+            str(group_id or "").strip() or str(unified_msg_origin or "").strip()
+        )
+        all_group_rules: List[Tuple[str, TimerTaskConfig]] = []
+        multi_group_rules: List[Tuple[str, TimerTaskConfig]] = []
+        single_group_rules: List[Tuple[str, TimerTaskConfig]] = []
+
+        for task in self.timer_tasks:
+            if not getattr(task, "enabled", False):
+                continue
+            if task.is_all_groups_rule():
+                all_group_rules.append(("全部群规则设置", task))
+            elif has_group_query and task.matches_group(group_id, unified_msg_origin):
+                if len(task.target_groups) == 1:
+                    single_group_rules.append(("本群独立设置", task))
+                else:
+                    multi_group_rules.append(("多群规则设置", task))
+
+        return all_group_rules + multi_group_rules + single_group_rules
+
+    def resolve_for_group(
+        self,
+        group_id: Any,
+        unified_msg_origin: Any = "",
+    ) -> 'PluginConfig':
+        """解析指定群组的最终生效配置（按 全局默认 < 旧版兼容规则 < 全群规则 < 多群规则 < 单群规则 层叠覆盖）。"""
+        resolved = copy.copy(self)
+        global_prompt = getattr(self, "_root_llm_system_prompt", self.llm_system_prompt)
+        setattr(resolved, "_root_llm_system_prompt", global_prompt)
+
+        has_group_query = bool(
+            str(group_id or "").strip() or str(unified_msg_origin or "").strip()
+        )
+        if has_group_query:
+            for legacy_rule in self.llm_group_title_styles:
+                if legacy_rule.matches_group(group_id, unified_msg_origin):
+                    raw_style = str(legacy_rule.title_style or "").strip()
+                    if raw_style.lower() in {"custom", "自定义", "自定义提示词"}:
+                        resolved.llm_title_style = "custom"
+                        resolved.llm_system_prompt = (
+                            legacy_rule.custom_prompt.strip() or global_prompt
+                        )
+                    else:
+                        resolved.llm_title_style = raw_style or "default"
+                        resolved.llm_system_prompt = ""
+
+        for _, task in self._iter_ordered_matching_tasks(group_id, unified_msg_origin):
+            self._apply_task_overrides(resolved, task, global_prompt)
+
+        return resolved
+
+    def get_group_override_sources(
+        self,
+        group_id: Any,
+        unified_msg_origin: Any = "",
+    ) -> Dict[str, str]:
+        """查询指定群组各解耦项的当前配置来源文案。"""
+        follow = TimerTaskConfig.FOLLOW_GLOBAL
+        sources = {
+            "theme": "跟随全局默认",
+            "rand": "跟随全局默认",
+            "rank_trend_enabled": "跟随全局默认",
+            "rank_trend_days": "跟随全局默认",
+            "count_emoji_reactions": "跟随全局默认",
+            "title_style": "跟随全局默认",
+            "llm_refresh_period": "跟随全局默认",
+        }
+        for legacy_rule in self.llm_group_title_styles:
+            if legacy_rule.matches_group(group_id, unified_msg_origin):
+                sources["title_style"] = (
+                    "本群独立设置" if len(legacy_rule.target_groups) == 1 else "多群规则设置"
+                )
+        for label, task in self._iter_ordered_matching_tasks(group_id, unified_msg_origin):
+            if task.theme and task.theme != follow:
+                sources["theme"] = label
+            if isinstance(task.rand, int) and task.rand > 0:
+                sources["rand"] = label
+            if task.rank_trend_enabled in ("true", "false"):
+                sources["rank_trend_enabled"] = label
+            if isinstance(task.rank_trend_days, int) and task.rank_trend_days > 0:
+                sources["rank_trend_days"] = label
+            if task.count_emoji_reactions in ("true", "false"):
+                sources["count_emoji_reactions"] = label
+            if task.title_style and task.title_style != follow:
+                sources["title_style"] = label
+            if task.llm_refresh_period and task.llm_refresh_period != follow:
+                sources["llm_refresh_period"] = label
+        return sources
+
     def get_matching_group_title_style_rule(
         self,
         group_id: Any,
         unified_msg_origin: Any = "",
-    ) -> Optional[GroupTitleStyleConfig]:
-        """查找目标群组命中的独立头衔风格规则（后添加的启用规则优先）。"""
+    ) -> Optional[Any]:
+        """查找目标群组命中的最高优先级头衔风格规则（兼容统一 timer_tasks 与旧版 llm_group_title_styles）。"""
+        follow = TimerTaskConfig.FOLLOW_GLOBAL
+        for _, task in reversed(self._iter_ordered_matching_tasks(group_id, unified_msg_origin)):
+            if task.title_style and task.title_style != follow:
+                return task
         for rule in reversed(self.llm_group_title_styles):
             if rule.matches_group(group_id, unified_msg_origin):
                 return rule
@@ -869,15 +1214,149 @@ class PluginConfig:
 
         若该群命中了启用的独立规则则使用群独立配置；否则回退到全局默认配置。
         """
-        rule = self.get_matching_group_title_style_rule(group_id, unified_msg_origin)
-        if rule is None:
-            return self.llm_title_style, self.llm_system_prompt
+        resolved = self.resolve_for_group(group_id, unified_msg_origin)
+        return resolved.llm_title_style, resolved.llm_system_prompt
 
-        raw_style = str(rule.title_style or "").strip()
-        if raw_style.lower() in {"custom", "自定义", "自定义提示词"}:
-            return "custom", (rule.custom_prompt.strip() or self.llm_system_prompt)
-        # 群独立规则明确指定了某个预设风格（包括 default），不混入全局自定义提示词
-        return raw_style or "default", ""
+    def upsert_group_rule(
+        self,
+        group_id: Any,
+        unified_msg_origin: Any = "",
+        **overrides: Any,
+    ) -> Optional[TimerTaskConfig]:
+        """在统一群组规则列表 ``timer_tasks`` 中为单个群创建、更新或清理独立解耦配置。
+
+        不会破坏含多个群的定时推送任务卡片；若存在仅针对该群的规则卡片则原地更新，
+        当纯独立设置卡片的所有解耦项均恢复为跟随全局时自动移除空卡片。
+        """
+        gid = str(group_id or "").strip()
+        if not gid:
+            return None
+
+        follow = TimerTaskConfig.FOLLOW_GLOBAL
+        match_keys = GroupTitleStyleConfig.extract_group_match_keys(
+            gid
+        ) | GroupTitleStyleConfig.extract_group_match_keys(unified_msg_origin)
+        preferred_target = str(unified_msg_origin or "").strip() or gid
+
+        # 若本次更新涉及 title_style，同步清理旧版 llm_group_title_styles 中该群的残留条目
+        if "title_style" in overrides:
+            cleaned_legacy: List[GroupTitleStyleConfig] = []
+            for rule in self.llm_group_title_styles:
+                remaining = [
+                    t
+                    for t in rule.target_groups
+                    if not (match_keys & GroupTitleStyleConfig.extract_group_match_keys(t))
+                ]
+                if remaining:
+                    rule.target_groups = remaining
+                    cleaned_legacy.append(rule)
+            self.llm_group_title_styles = cleaned_legacy
+
+        # 若有非推送的多群纯覆盖规则包含该群，且本次正在将某字段重置回 follow_global / 0，先将该群从非推送多群覆盖卡片拆出（保留该卡片对其他群的设置）
+        for field_name, raw_val in list(overrides.items()):
+            is_reset = (
+                raw_val is None
+                or (field_name in {"rand", "rank_trend_days"} and int(raw_val or 0) <= 0)
+                or (
+                    field_name
+                    in {
+                        "theme",
+                        "rank_trend_enabled",
+                        "count_emoji_reactions",
+                        "title_style",
+                        "llm_refresh_period",
+                    }
+                    and TimerTaskConfig.normalize_optional_choice(raw_val) == follow
+                )
+            )
+            if not is_reset:
+                continue
+            cleaned_tasks: List[TimerTaskConfig] = []
+            for task in self.timer_tasks:
+                if (
+                    not getattr(task, "push_enabled", True)
+                    and not task.is_all_groups_rule()
+                    and len(task.target_groups) > 1
+                    and task.matches_group(gid, unified_msg_origin)
+                ):
+                    remaining = [
+                        t
+                        for t in task.target_groups
+                        if not (match_keys & GroupTitleStyleConfig.extract_group_match_keys(t))
+                    ]
+                    if remaining:
+                        task.target_groups = remaining
+                        cleaned_tasks.append(task)
+                else:
+                    cleaned_tasks.append(task)
+            self.timer_tasks = cleaned_tasks
+
+        # 查找现有的单群规则（优先匹配非推送的 group_override 单群卡片，其次单群 rank_push 卡片）
+        target_task: Optional[TimerTaskConfig] = None
+        for task in reversed(self.timer_tasks):
+            if (
+                task.enabled
+                and not task.is_all_groups_rule()
+                and len(task.target_groups) == 1
+                and task.matches_group(gid, unified_msg_origin)
+            ):
+                target_task = task
+                break
+
+        created_new = False
+        if target_task is None:
+            target_task = TimerTaskConfig.from_dict(
+                {
+                    "__template_key": "group_override",
+                    "enabled": True,
+                    "apply_to_all_groups": False,
+                    "target_groups": [preferred_target],
+                    "push_enabled": False,
+                }
+            )
+            created_new = True
+
+        if "theme" in overrides:
+            target_task.theme = TimerTaskConfig.normalize_optional_choice(overrides["theme"])
+        if "rand" in overrides:
+            target_task.rand = TimerTaskConfig.normalize_optional_int(overrides["rand"], 1, 100)
+        if "rank_trend_enabled" in overrides:
+            target_task.rank_trend_enabled = TimerTaskConfig.normalize_tri_state_bool(
+                overrides["rank_trend_enabled"]
+            )
+        if "rank_trend_days" in overrides:
+            target_task.rank_trend_days = TimerTaskConfig.normalize_optional_int(
+                overrides["rank_trend_days"], 2, 30
+            )
+        if "count_emoji_reactions" in overrides:
+            target_task.count_emoji_reactions = TimerTaskConfig.normalize_tri_state_bool(
+                overrides["count_emoji_reactions"]
+            )
+        if "title_style" in overrides:
+            target_task.title_style = TimerTaskConfig.normalize_optional_choice(
+                overrides["title_style"]
+            )
+            if target_task.title_style != "custom":
+                target_task.custom_prompt = ""
+        if "custom_prompt" in overrides:
+            target_task.custom_prompt = str(overrides["custom_prompt"] or "")
+        if "llm_refresh_period" in overrides:
+            target_task.llm_refresh_period = TimerTaskConfig.normalize_optional_choice(
+                overrides["llm_refresh_period"]
+            )
+
+        if created_new:
+            if target_task.has_custom_overrides():
+                self.timer_tasks.append(target_task)
+                return target_task
+            return None
+
+        # 如果已有单群卡片未开启定时推送，且所有解耦覆盖项都已恢复默认，自动清理该卡片
+        if not target_task.push_enabled and not target_task.has_custom_overrides():
+            self.timer_tasks = [t for t in self.timer_tasks if t is not target_task]
+            return None
+
+        return target_task
 
     def set_group_title_style(
         self,
@@ -885,53 +1364,11 @@ class PluginConfig:
         title_style: Optional[str],
         unified_msg_origin: Any = "",
     ) -> None:
-        """为单个群组设置或清除独立头衔风格（供群内管理命令调用并同步回配置）。
-
-        Args:
-            group_id: 目标群号。
-            title_style: 规范化风格名；传入 ``None`` 表示清除该群独立设置（恢复跟随全局）。
-            unified_msg_origin: 可选的会话标识，一并清理可能以 UMO 形式填写的旧条目。
-        """
-        gid = str(group_id or "").strip()
-        if not gid:
-            return
-        match_keys = GroupTitleStyleConfig.extract_group_match_keys(
-            gid
-        ) | GroupTitleStyleConfig.extract_group_match_keys(unified_msg_origin)
-
-        cleaned_rules: List[GroupTitleStyleConfig] = []
-        for rule in self.llm_group_title_styles:
-            remaining = [
-                target
-                for target in rule.target_groups
-                if not (match_keys & GroupTitleStyleConfig.extract_group_match_keys(target))
-            ]
-            if remaining:
-                rule.target_groups = remaining
-                cleaned_rules.append(rule)
-        self.llm_group_title_styles = cleaned_rules
-
-        if title_style is None:
-            return
-
-        # 若已有同预设风格且无专属自定义提示词的启用规则，直接并入以保持 Web 面板整洁
-        for rule in self.llm_group_title_styles:
-            if (
-                rule.enabled
-                and rule.title_style == title_style
-                and not rule.custom_prompt.strip()
-            ):
-                if gid not in rule.target_groups:
-                    rule.target_groups.append(gid)
-                return
-
-        self.llm_group_title_styles.append(
-            GroupTitleStyleConfig(
-                enabled=True,
-                target_groups=[gid],
-                title_style=title_style,
-                custom_prompt="",
-            )
+        """为单个群组设置或清除独立头衔风格（写入统一群组规则列表并兼容旧调用）。"""
+        self.upsert_group_rule(
+            group_id,
+            unified_msg_origin=unified_msg_origin,
+            title_style=title_style if title_style is not None else TimerTaskConfig.FOLLOW_GLOBAL,
         )
 
 
