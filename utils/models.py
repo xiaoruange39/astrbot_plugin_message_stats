@@ -783,6 +783,8 @@ class PluginConfig:
         self.llm_max_cached_messages = 30
         self.llm_enable_on_manual = False
         self.llm_sync_qq_title = False
+        # 头衔生成黑名单（支持纯用户ID全局屏蔽，或 群号:用户ID 单群屏蔽；不影响正常发言统计与排行）
+        self.llm_title_blocked_users: List[str] = []
         # Telegram Bot Token（用于获取TG用户头像）
         self.tg_bot_token = ""
         
@@ -894,6 +896,7 @@ class PluginConfig:
             "llm_max_cached_messages": self.llm_max_cached_messages,
             "llm_enable_on_manual": self.llm_enable_on_manual,
             "llm_sync_qq_title": self.llm_sync_qq_title,
+            "llm_title_blocked_users": list(self.llm_title_blocked_users),
             "llm_prompt_version": self.llm_prompt_version,
             "tg_bot_token": self.tg_bot_token,
             "dc_bot_token": self.dc_bot_token
@@ -1026,6 +1029,11 @@ class PluginConfig:
             config.llm_max_cached_messages = 30
         config.llm_enable_on_manual = data.get("llm_enable_on_manual", False)
         config.llm_sync_qq_title = bool(data.get("llm_sync_qq_title", False))
+        raw_title_blocked = data.get("llm_title_blocked_users", [])
+        if isinstance(raw_title_blocked, (str, int)):
+            raw_title_blocked = [str(raw_title_blocked)]
+        if isinstance(raw_title_blocked, list):
+            config.llm_title_blocked_users = TimerTaskConfig.dedupe_groups(raw_title_blocked)
         config.llm_prompt_version = data.get("llm_prompt_version", "")
         
         # Token 配置（不持久化到磁盘，从 AstrBot 配置读取，已在初始化时通过 config 传入）
@@ -1357,6 +1365,137 @@ class PluginConfig:
             return None
 
         return target_task
+
+    @staticmethod
+    def _split_scoped_title_block_entry(raw_entry: Any) -> Tuple[str, str]:
+        """解析头衔黑名单单条配置，返回 ``(scope_group, user_id)``。
+
+        - 纯用户 ID（如 ``"2842560832"``）返回 ``("", "2842560832")``，代表全群生效；
+        - 带群作用域（如 ``"1081839722:2842560832"``、``"1081839722/2842560832"`` 或
+          ``"Amy:GroupMessage:1081839722:2842560832"``）返回 ``(group_part, user_id)``。
+        """
+        text = str(raw_entry or "").strip()
+        if not text:
+            return "", ""
+        for sep in ("/", "|"):
+            if sep in text:
+                grp, uid = text.rsplit(sep, 1)
+                return grp.strip(), uid.strip()
+        if ":" in text:
+            grp, uid = text.rsplit(":", 1)
+            return grp.strip(), uid.strip()
+        return "", text
+
+    def is_user_title_blocked(self, user_id: Any, group_id: Any = "") -> bool:
+        """判断指定用户在目标群聊（或全局）是否处于头衔生成黑名单中。"""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return False
+        for full_blocked in getattr(self, "blocked_users", []) or []:
+            if str(full_blocked).strip() == uid:
+                return True
+
+        group_keys = GroupTitleStyleConfig.extract_group_match_keys(group_id)
+        for entry in getattr(self, "llm_title_blocked_users", []) or []:
+            scope_grp, target_uid = self._split_scoped_title_block_entry(entry)
+            if target_uid != uid:
+                continue
+            if not scope_grp:
+                return True
+            if group_keys and (
+                group_keys & GroupTitleStyleConfig.extract_group_match_keys(scope_grp)
+            ):
+                return True
+        return False
+
+    def get_title_blocked_user_ids_for_group(self, group_id: Any = "") -> set:
+        """返回在指定群聊中所有不参与头衔生成与 QQ 专属头衔下发的用户 ID 集合。"""
+        blocked: set = {
+            str(u).strip()
+            for u in (getattr(self, "blocked_users", []) or [])
+            if str(u).strip()
+        }
+        group_keys = GroupTitleStyleConfig.extract_group_match_keys(group_id)
+        for entry in getattr(self, "llm_title_blocked_users", []) or []:
+            scope_grp, target_uid = self._split_scoped_title_block_entry(entry)
+            if not target_uid:
+                continue
+            if not scope_grp:
+                blocked.add(target_uid)
+            elif group_keys and (
+                group_keys & GroupTitleStyleConfig.extract_group_match_keys(scope_grp)
+            ):
+                blocked.add(target_uid)
+        return blocked
+
+    def add_title_blocked_user(self, user_id: Any, group_id: Any = "") -> bool:
+        """将用户加入头衔生成黑名单（传入 ``group_id`` 为单群屏蔽，留空为全局屏蔽）。
+
+        Returns:
+            若新增了黑名单条目返回 ``True``，已在黑名单中则返回 ``False``。
+        """
+        uid = str(user_id or "").strip()
+        if not uid:
+            return False
+        gid = str(group_id or "").strip()
+        if ":" in gid:
+            gid = gid.rsplit(":", 1)[-1].strip()
+
+        if self.is_user_title_blocked(uid, gid):
+            # 若此前仅单群屏蔽而本次要求升级为全局屏蔽，继续写入全局条目
+            if gid or any(
+                self._split_scoped_title_block_entry(e) == ("", uid)
+                for e in self.llm_title_blocked_users
+            ):
+                return False
+
+        token = f"{gid}:{uid}" if gid else uid
+        if token not in self.llm_title_blocked_users:
+            self.llm_title_blocked_users.append(token)
+            return True
+        return False
+
+    def remove_title_blocked_user(
+        self,
+        user_id: Any,
+        group_id: Any = "",
+        *,
+        remove_global: bool = True,
+    ) -> bool:
+        """将用户从头衔生成黑名单中移除。
+
+        Args:
+            user_id: 目标用户 ID。
+            group_id: 当前群号（会移除匹配该群的 ``群号:用户ID`` 条目）。
+            remove_global: 是否同时移除不带群号的全局 ``用户ID`` 条目。
+
+        Returns:
+            是否有任何条目被移除。
+        """
+        uid = str(user_id or "").strip()
+        if not uid or not self.llm_title_blocked_users:
+            return False
+        group_keys = GroupTitleStyleConfig.extract_group_match_keys(group_id)
+        kept: List[str] = []
+        removed = False
+        for entry in self.llm_title_blocked_users:
+            scope_grp, target_uid = self._split_scoped_title_block_entry(entry)
+            if target_uid != uid:
+                kept.append(entry)
+                continue
+            if not scope_grp:
+                if remove_global or not group_keys:
+                    removed = True
+                else:
+                    kept.append(entry)
+            elif not group_keys or (
+                group_keys & GroupTitleStyleConfig.extract_group_match_keys(scope_grp)
+            ):
+                removed = True
+            else:
+                kept.append(entry)
+        self.llm_title_blocked_users = kept
+        return removed
 
     def set_group_title_style(
         self,

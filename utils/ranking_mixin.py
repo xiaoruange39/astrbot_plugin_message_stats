@@ -108,6 +108,10 @@ class RankingMixin:
                         current_style_sig = llm_analyzer.style_signature
                         today_date = date.today()
                         for u, period_count in ranked_users_for_llm:
+                            if hasattr(config, "is_user_title_blocked") and config.is_user_title_blocked(
+                                u.user_id, group_id
+                            ):
+                                continue
                             if should_refresh_user_llm_title(
                                 u,
                                 current_style_sig=current_style_sig,
@@ -144,11 +148,15 @@ class RankingMixin:
                         if token_usage and token_usage.get("total_tokens", 0) > 0:
                             token_usage_info = token_usage
 
-                        # 构建完整的titles_map：已有头衔 + 新生成的头衔
+                        # 构建完整的titles_map：已有头衔 + 新生成的头衔（跳过头衔黑名单成员）
                         titles_map = {}
 
                         # 1. 先加载已有持久化头衔
                         for user_data_item, _ in filtered_data:
+                            if hasattr(config, "is_user_title_blocked") and config.is_user_title_blocked(
+                                user_data_item.user_id, group_id
+                            ):
+                                continue
                             if user_data_item.llm_title:
                                 titles_map[user_data_item.user_id] = {
                                     "title": user_data_item.llm_title,
@@ -160,6 +168,10 @@ class RankingMixin:
                             self.logger.info(f"✅ LLM头衔生成成功: 为 {len(titles)} 个新用户生成了头衔")
                             today_iso = str(today_date)
                             for user_data_item, _ in filtered_data:
+                                if hasattr(config, "is_user_title_blocked") and config.is_user_title_blocked(
+                                    user_data_item.user_id, group_id
+                                ):
+                                    continue
                                 if user_data_item.user_id in titles:
                                     info = titles[user_data_item.user_id]
                                     if isinstance(info, dict):
@@ -187,15 +199,21 @@ class RankingMixin:
                                 await self.data_manager.save_group_data(group_id, group_data_for_save)
                                 self.logger.info("头衔数据已持久化保存到文件")
 
-                            # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（仅机器人为 QQ 群主时生效）
+                            # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（下发前自动备份原头衔，并跳过头衔黑名单成员）
                             if getattr(config, "llm_sync_qq_title", False):
+                                blocked_for_title = (
+                                    config.get_title_blocked_user_ids_for_group(group_id)
+                                    if hasattr(config, "get_title_blocked_user_ids_for_group")
+                                    else getattr(config, "blocked_users", None)
+                                )
                                 await sync_qq_group_special_titles(
                                     context=self.context,
                                     group_id=group_id,
                                     titles=titles,
                                     unified_msg_origin=group_info.unified_msg_origin,
                                     event=event,
-                                    blocked_users=getattr(config, "blocked_users", None),
+                                    blocked_users=blocked_for_title,
+                                    backup_store=getattr(self.data_manager, "qq_title_backup_store", None),
                                 )
                         else:
                             self.logger.info(f"所有用户已有持久化头衔，无需LLM分析，使用已有头衔")
@@ -266,10 +284,25 @@ class RankingMixin:
         if not group_data:
             return None
 
-        # 加载持久化的头衔到运行时字段
-        # 确保即使不触发LLM分析，排行榜也能显示已有的头衔
+        # 解析当前群组的独立解耦配置（主题、人数、趋势、趋势天数、头衔风格、刷新周期等）
+        unified_msg_origin = (
+            getattr(event, "unified_msg_origin", "")
+            or self.group_unified_msg_origins.get(group_id, "")
+        )
+        config = (
+            self.plugin_config.resolve_for_group(group_id, unified_msg_origin)
+            if hasattr(self.plugin_config, "resolve_for_group")
+            else self.plugin_config
+        )
+
+        # 加载持久化的头衔到运行时字段（头衔黑名单中的成员不显示任何头衔）
         for user in group_data:
-            if user.llm_title:
+            if hasattr(config, "is_user_title_blocked") and config.is_user_title_blocked(
+                user.user_id, group_id
+            ):
+                user.display_title = None
+                user.display_title_color = None
+            elif user.llm_title:
                 user.display_title = user.llm_title
                 if user.llm_title_color:
                     user.display_title_color = user.llm_title_color
@@ -295,17 +328,6 @@ class RankingMixin:
 
         # 对数据进行排序
         filtered_data = sorted(filtered_data_with_values, key=lambda x: x[1], reverse=True)
-
-        # 解析当前群组的独立解耦配置（主题、人数、趋势、趋势天数、头衔风格、刷新周期等）
-        unified_msg_origin = (
-            getattr(event, "unified_msg_origin", "")
-            or self.group_unified_msg_origins.get(group_id, "")
-        )
-        config = (
-            self.plugin_config.resolve_for_group(group_id, unified_msg_origin)
-            if hasattr(self.plugin_config, "resolve_for_group")
-            else self.plugin_config
-        )
         self._apply_rank_trend_labels(
             group_data,
             filtered_data,

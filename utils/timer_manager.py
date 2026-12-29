@@ -727,18 +727,6 @@ class TimerManager:
             self.logger.warning(f"群组 {group_id} 没有数据")
             return False
         
-        # 加载持久化的头衔到运行时字段
-        # 确保即使本次不触发LLM分析，排行榜也能显示已有的头衔
-        for user in group_data:
-            if user.llm_title:
-                user.display_title = user.llm_title
-                if user.llm_title_color:
-                    user.display_title_color = user.llm_title_color
-        
-        # 定时/手动推送前补齐缺失昵称，避免图片里显示空昵称
-        await self._ensure_nicknames_for_push(group_id, group_data)
-
-        
         # 解析当前群组的独立解耦配置（主题、人数、趋势、趋势天数、头衔风格、头衔刷新周期等）
         group_umo = self.group_unified_msg_origins.get(str(group_id), "")
         effective_config = (
@@ -746,6 +734,21 @@ class TimerManager:
             if hasattr(config, "resolve_for_group")
             else config
         )
+
+        # 加载持久化的头衔到运行时字段（处于头衔生成黑名单中的成员不展示头衔）
+        for user in group_data:
+            if hasattr(effective_config, "is_user_title_blocked") and effective_config.is_user_title_blocked(
+                user.user_id, group_id
+            ):
+                user.display_title = None
+                user.display_title_color = None
+            elif user.llm_title:
+                user.display_title = user.llm_title
+                if user.llm_title_color:
+                    user.display_title_color = user.llm_title_color
+        
+        # 定时/手动推送前补齐缺失昵称，避免图片里显示空昵称
+        await self._ensure_nicknames_for_push(group_id, group_data)
 
         # 如果启用了 LLM 头衔分析，先调用 LLM 生成头衔
         token_usage_info = None
@@ -781,6 +784,10 @@ class TimerManager:
                 today_date = date.today()
                 for u in group_data:
                     if u.message_count <= 0:
+                        continue
+                    if hasattr(effective_config, "is_user_title_blocked") and effective_config.is_user_title_blocked(
+                        u.user_id, group_id
+                    ):
                         continue
                     if should_refresh_user_llm_title(
                         u,
@@ -819,9 +826,13 @@ class TimerManager:
                 if token_usage and token_usage.get("total_tokens", 0) > 0:
                     token_usage_info = token_usage
                 
-                # 构建titles_map：已有头衔 + 新生成的头衔
+                # 构建titles_map：已有头衔 + 新生成的头衔（过滤头衔生成黑名单成员）
                 titles_map = {}
                 for user in group_data:
+                    if hasattr(effective_config, "is_user_title_blocked") and effective_config.is_user_title_blocked(
+                        user.user_id, group_id
+                    ):
+                        continue
                     if user.llm_title:
                         titles_map[user.user_id] = {
                             "title": user.llm_title,
@@ -832,6 +843,10 @@ class TimerManager:
                     self.logger.info(f"✅ LLM头衔生成成功: 为 {len(titles)} 个新用户生成了头衔")
                     today_iso = str(today_date)
                     for user in group_data:
+                        if hasattr(effective_config, "is_user_title_blocked") and effective_config.is_user_title_blocked(
+                            user.user_id, group_id
+                        ):
+                            continue
                         if user.user_id in titles:
                             info = titles[user.user_id]
                             if isinstance(info, dict):
@@ -861,14 +876,20 @@ class TimerManager:
                     await self.data_manager.save_group_data(group_id, group_data)
                     self.logger.info("定时推送头衔数据已持久化保存到文件")
 
-                    # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（仅机器人为 QQ 群主时生效）
+                    # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（下发前自动缓存备份原头衔，且跳过头衔黑名单成员）
                     if getattr(effective_config, "llm_sync_qq_title", False):
+                        blocked_for_title = (
+                            effective_config.get_title_blocked_user_ids_for_group(group_id)
+                            if hasattr(effective_config, "get_title_blocked_user_ids_for_group")
+                            else getattr(effective_config, "blocked_users", None)
+                        )
                         await sync_qq_group_special_titles(
                             context=self.context,
                             group_id=group_id,
                             titles=titles,
                             unified_msg_origin=group_umo,
-                            blocked_users=getattr(effective_config, "blocked_users", None),
+                            blocked_users=blocked_for_title,
+                            backup_store=getattr(self.data_manager, "qq_title_backup_store", None),
                         )
                 else:
                     self.logger.info(f"所有用户已有持久化头衔，无需LLM分析，使用已有头衔")

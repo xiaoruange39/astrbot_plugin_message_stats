@@ -21,6 +21,7 @@ from .models import UserData, PluginConfig, MessageDate
 from .data_stores import GroupDataStore, ConfigManager, PluginCache
 from .message_content_store import MessageContentStore
 from .sticker_stats_store import StickerStatsStore
+from .qq_title_helper import QQTitleBackupStore
 from .exception_handlers import safe_data_operation, safe_file_operation, safe_cache_operation, safe_config_operation, safe_calculation
 from .group_id_utils import is_valid_group_id, is_valid_user_id, normalize_group_id, normalize_user_id
 
@@ -72,6 +73,7 @@ class DataManager:
         self.group_store = GroupDataStore(self.groups_dir, self.logger)
         self.message_content_store = MessageContentStore(self.message_contents_dir, self.logger)
         self.sticker_stats_store = StickerStatsStore(self.stickers_dir, self.logger)
+        self.qq_title_backup_store = QQTitleBackupStore(self.data_dir / "qq_title_backups.json")
         self.config_manager = ConfigManager(self.config_file, self.logger)
         self.cache_manager = PluginCache(
             data_cache_maxsize=DATA_CACHE_MAXSIZE,

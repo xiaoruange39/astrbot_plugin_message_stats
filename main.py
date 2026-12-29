@@ -33,6 +33,11 @@ from .utils.qq_official_helper import (
     official_author_profile,
     official_avatar_url,
 )
+from .utils.qq_title_helper import (
+    resolve_aiocqhttp_clients,
+    restore_qq_group_special_titles,
+    snapshot_qq_group_original_titles,
+)
 from .utils.web_panel_mixin import WebPanelMixin
 from .utils.stats_mixin import StatsMixin
 from .utils.help_mixin import HelpMixin
@@ -203,6 +208,7 @@ class MessageStatsPlugin(Star):
         
         # 里程碑目标 set 缓存
         self._milestone_set: Set[int] = set(getattr(self.plugin_config, 'milestone_targets', []))
+        self._qq_title_reconcile_lock = asyncio.Lock()
 
     def _schedule_file_cleanup(self, file_path: str, delay_seconds: int = 300):
         if file_path:
@@ -315,9 +321,59 @@ class MessageStatsPlugin(Star):
     IMAGE_MODE_ENABLE_ALIASES = {'1', 'true', '开', 'on', 'yes'}
     IMAGE_MODE_DISABLE_ALIASES = {'0', 'false', '关', 'off', 'no'}
     
+    async def _sync_onebot_groups_from_client(self, cqhttp, client, self_id_hint=None) -> int:
+        """从已连接的 OneBot 客户端自动拉取所有 QQ 群列表，预热 UMO 与群名称缓存。"""
+        try:
+            meta = cqhttp.meta() if hasattr(cqhttp, "meta") and callable(cqhttp.meta) else None
+            platform_id = str(getattr(meta, "id", "") or "aiocqhttp").strip()
+            api_obj = getattr(client, "api", None)
+            if not (api_obj and hasattr(api_obj, "call_action")):
+                return 0
+            extra_kwargs = {}
+            if self_id_hint:
+                try:
+                    extra_kwargs["self_id"] = int(str(self_id_hint).strip())
+                except ValueError:
+                    pass
+            elif isinstance(getattr(client, "_wsr_api_clients", None), dict) and client._wsr_api_clients:
+                first_sid = str(next(iter(client._wsr_api_clients.keys())) or "").strip()
+                if first_sid.isdigit():
+                    extra_kwargs["self_id"] = int(first_sid)
+
+            group_list = await api_obj.call_action("get_group_list", **extra_kwargs)
+            if isinstance(group_list, dict) and isinstance(group_list.get("data"), list):
+                group_list = group_list["data"]
+            if not isinstance(group_list, list):
+                return 0
+
+            synced_groups = 0
+            for grp in group_list:
+                if not isinstance(grp, dict):
+                    continue
+                gid = str(grp.get("group_id", "") or "").strip()
+                gname = str(grp.get("group_name", "") or "").strip()
+                if not gid:
+                    continue
+                umo_val = f"{platform_id}:GroupMessage:{gid}"
+                if gid not in self.group_unified_msg_origins:
+                    self.group_unified_msg_origins[gid] = umo_val
+                    self.group_unified_msg_origins[umo_val] = umo_val
+                    self._umo_dirty = True
+                    synced_groups += 1
+                if gname:
+                    self._remember_group_name(gid, gname)
+            if synced_groups > 0:
+                self.logger.info(
+                    f"✅ 已从 OneBot 自动同步 {synced_groups} 个已存在 QQ 群的会话标识与群名"
+                )
+            return synced_groups
+        except Exception as e:
+            self.logger.debug(f"自动拉取 OneBot 群列表跳过: {e}")
+            return 0
+
     @filter.on_astrbot_loaded()
     async def on_astrbot_loaded(self):
-        """AstrBot 加载完成后注册戳一戳事件监听（仅 aiocqhttp 平台）"""
+        """AstrBot 加载完成后注册戳一戳与 OneBot 反向 WS 连接就绪监听（仅 aiocqhttp 平台）"""
         try:
             platform_manager = getattr(self.context, "platform_manager", None)
             if platform_manager and hasattr(platform_manager, "get_insts"):
@@ -337,37 +393,19 @@ class MessageStatsPlugin(Star):
             if not client:
                 return
 
-            # 自动拉取 OneBot 当前已加入的所有 QQ 群聊列表，预热 UMO 与群名称缓存
-            try:
-                meta = cqhttp.meta() if hasattr(cqhttp, "meta") and callable(cqhttp.meta) else None
-                platform_id = str(getattr(meta, "id", "") or "aiocqhttp").strip()
-                api_obj = getattr(client, "api", None)
-                if api_obj and hasattr(api_obj, "call_action"):
-                    group_list = await api_obj.call_action("get_group_list")
-                    if isinstance(group_list, list):
-                        synced_groups = 0
-                        for grp in group_list:
-                            if not isinstance(grp, dict):
-                                continue
-                            gid = str(grp.get("group_id", "") or "").strip()
-                            gname = str(grp.get("group_name", "") or "").strip()
-                            if not gid:
-                                continue
-                            umo_val = f"{platform_id}:GroupMessage:{gid}"
-                            if gid not in self.group_unified_msg_origins:
-                                self.group_unified_msg_origins[gid] = umo_val
-                                self.group_unified_msg_origins[umo_val] = umo_val
-                                self._umo_dirty = True
-                                synced_groups += 1
-                            if gname:
-                                self._remember_group_name(gid, gname)
-                        if synced_groups > 0:
-                            self.logger.info(
-                                f"✅ 已从 OneBot 自动同步 {synced_groups} 个已存在 QQ 群的会话标识与群名"
-                            )
-            except Exception as e:
-                self.logger.debug(f"自动拉取 OneBot 群列表跳过: {e}")
-            
+            # 若此时反向 WS 已就绪（如热重载场景），立即同步一次群列表与头衔备份
+            await self._sync_onebot_groups_from_client(cqhttp, client)
+
+            # 注册反向 WebSocket 连接建立回调：冷启动时 NapCat/Lagrange 连入后自动同步群列表并预备份原群头衔
+            if hasattr(client, "on_websocket_connection") and callable(client.on_websocket_connection):
+                @client.on_websocket_connection
+                async def on_onebot_ws_connected(ws_event):
+                    sid = getattr(ws_event, "self_id", None)
+                    await self._sync_onebot_groups_from_client(cqhttp, client, self_id_hint=sid)
+                    asyncio.create_task(
+                        self._reconcile_qq_title_backups_and_restores(wait_seconds=1.0)
+                    )
+
             @client.on_notice()
             async def on_poke(event):
                 try:
@@ -382,8 +420,9 @@ class MessageStatsPlugin(Star):
                         await self._record_message_stats(gid, uid, f"用户{uid}")
                 except Exception as e:
                     self.logger.debug(f"戳一戳处理异常: {e}")
-            
-            self.logger.info("✅ 戳一戳统计监听注册成功")
+
+            self.logger.info("✅ 戳一戳统计与 OneBot 连接就绪监听注册成功")
+            asyncio.create_task(self._reconcile_qq_title_backups_and_restores(wait_seconds=0.8))
         except Exception as e:
             self.logger.info(f"戳一戳监听注册失败（非 aiocqhttp 平台）: {e}")
 
@@ -426,6 +465,9 @@ class MessageStatsPlugin(Star):
             
             # 启动后台批量保存任务（优化A）
             await self._start_background_save()
+
+            # 后台协调 QQ 群原专属头衔预备份与开关关闭/黑名单后的自动恢复
+            asyncio.create_task(self._reconcile_qq_title_backups_and_restores(wait_seconds=1.2))
             
             self.logger.info("群发言统计插件初始化完成")
             
@@ -1046,6 +1088,11 @@ class MessageStatsPlugin(Star):
                     await self.image_generator._prefetch_avatars([target_user_data], group_info)
                     avatar_url = self.image_generator._get_avatar_url(target_user_data, nickname, group_info)
                 
+            is_title_blocked = (
+                self.plugin_config.is_user_title_blocked(target_uid, group_id)
+                if hasattr(self.plugin_config, "is_user_title_blocked")
+                else False
+            )
             data = {
                 'group_id': group_id,
                 'unified_msg_origin': getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, ""),
@@ -1059,8 +1106,8 @@ class MessageStatsPlugin(Star):
                 'monthly': monthly_count,
                 'active_days': active_days,
                 'last_date': target_user_data.last_date,
-                'llm_title': target_user_data.llm_title or target_user_data.display_title,
-                'llm_color': target_user_data.llm_title_color or target_user_data.display_title_color,
+                'llm_title': None if is_title_blocked else (target_user_data.llm_title or target_user_data.display_title),
+                'llm_color': None if is_title_blocked else (target_user_data.llm_title_color or target_user_data.display_title_color),
                 'rank': rank,
                 'percentage': f"{percentage:.1f}",
             }
@@ -1460,6 +1507,15 @@ class MessageStatsPlugin(Star):
         cache_on = bool(getattr(eff_cfg, "llm_cache_message_content", False))
         max_cached = getattr(eff_cfg, "llm_max_cached_messages", 30)
         cache_text = f"已开启（最多 {max_cached} 条/人）" if cache_on else "未开启（仅按统计数据生成）"
+        full_blocked_set = {
+            str(u).strip()
+            for u in (getattr(root_cfg, "blocked_users", []) or [])
+            if str(u).strip()
+        }
+        blocked_cnt = len(
+            root_cfg.get_title_blocked_user_ids_for_group(group_id) - full_blocked_set
+        )
+        blocked_text = f"{blocked_cnt} 人已屏蔽头衔" if blocked_cnt > 0 else "暂无"
 
         prefix = (self._get_wake_prefixes() or ["/"])[0]
         return (
@@ -1472,6 +1528,7 @@ class MessageStatsPlugin(Star):
             f"• 头衔风格：{eff_style_label}（{sources['title_style']}）\n"
             f"• 头衔刷新周期：{period_label}（{sources['llm_refresh_period']}）\n"
             f"• 消息内容分析：{cache_text}\n"
+            f"• 头衔黑名单：{blocked_text}（可发 {prefix}不想玩头衔 自助退出）\n"
             f"━━━━━━━━━━━━━━\n"
             f"💡 本群独立设置指令（参数填「跟随全局」即可恢复默认）：\n"
             f"• {prefix}设置发言榜主题 手记/极客/晴雪/...\n"
@@ -1822,6 +1879,465 @@ class MessageStatsPlugin(Star):
         except Exception as e:
             self.logger.error(f"设置本群贴表情统计失败: {e}", exc_info=True)
             yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    # ========== QQ 群原专属头衔自动备份/恢复 与 头衔生成黑名单 ==========
+
+    async def _reconcile_qq_title_backups_and_restores(self, wait_seconds: float = 0.0) -> None:
+        """协调 QQ 群原始专属头衔预缓存备份，以及开关关闭/加入头衔黑名单后的自动还原。"""
+        if wait_seconds > 0:
+            await asyncio.sleep(wait_seconds)
+        async with self._qq_title_reconcile_lock:
+            try:
+                backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+                if backup_store is None:
+                    return
+                await backup_store.ensure_loaded()
+
+                sync_on = bool(getattr(self.plugin_config, "llm_sync_qq_title", False))
+
+                # 1) 若关闭了「同步下发头衔到 QQ 群专属头衔」且存在曾被插件修改过的头衔记录，自动恢复回原头衔
+                if not sync_on and backup_store.has_any_plugin_modified():
+                    restored = await restore_qq_group_special_titles(
+                        context=self.context,
+                        backup_store=backup_store,
+                        group_umo_map=self.group_unified_msg_origins,
+                    )
+                    if restored > 0:
+                        self.logger.info(
+                            f"✅ 检测到已关闭 QQ 群专属头衔下发，已自动为 {restored} 名群友恢复原始群专属头衔"
+                        )
+
+                # 2) 若开启状态下有成员被新加入「头衔生成黑名单」，自动恢复这些黑名单成员的原始群头衔并清理缓存头衔
+                if backup_store.has_any_plugin_modified():
+                    for gid in list(backup_store.get_modified_groups()):
+                        newly_blocked = [
+                            uid
+                            for uid, _, _ in backup_store.get_modified_users_in_group(gid)
+                            if self.plugin_config.is_user_title_blocked(uid, gid)
+                        ]
+                        if newly_blocked:
+                            restored_blk = await restore_qq_group_special_titles(
+                                context=self.context,
+                                backup_store=backup_store,
+                                group_id=gid,
+                                user_ids=newly_blocked,
+                                group_umo_map=self.group_unified_msg_origins,
+                            )
+                            for uid in newly_blocked:
+                                await self._clear_user_persisted_llm_title(gid, uid)
+                            if restored_blk > 0:
+                                self.logger.info(
+                                    f"✅ 已自动为群 {gid} 头衔黑名单中的 {restored_blk} 名成员恢复原始群专属头衔"
+                                )
+
+                # 3) 预先缓存备份机器人作为群主的所有 QQ 群原专属头衔（开启下发头衔前即提前备份就绪）
+                clients = resolve_aiocqhttp_clients(context=self.context)
+                if not clients:
+                    return
+
+                candidate_gids: Set[str] = set()
+                for client in clients:
+                    api_obj = getattr(client, "api", None)
+                    call_fn = getattr(api_obj, "call_action", None) or getattr(client, "call_action", None)
+                    if not callable(call_fn):
+                        continue
+                    wsr_map = getattr(client, "_wsr_api_clients", None)
+                    param_candidates = [{}]
+                    if isinstance(wsr_map, dict) and wsr_map:
+                        param_candidates = [
+                            {"self_id": int(str(sid).strip())}
+                            for sid in list(wsr_map.keys())
+                            if str(sid).strip().isdigit()
+                        ] or [{}]
+                    for extra_params in param_candidates:
+                        try:
+                            grp_list = await call_fn("get_group_list", **extra_params)
+                            if isinstance(grp_list, dict) and isinstance(grp_list.get("data"), list):
+                                grp_list = grp_list["data"]
+                            if isinstance(grp_list, list):
+                                for grp in grp_list:
+                                    if isinstance(grp, dict) and grp.get("group_id"):
+                                        candidate_gids.add(str(grp["group_id"]).strip())
+                        except Exception:
+                            continue
+
+                if not candidate_gids:
+                    for key in list(self.group_unified_msg_origins.keys()):
+                        if str(key).strip().isdigit():
+                            candidate_gids.add(str(key).strip())
+
+                backed_groups = 0
+                backed_members = 0
+                for gid in sorted(candidate_gids):
+                    res = await snapshot_qq_group_original_titles(
+                        context=self.context,
+                        group_id=gid,
+                        backup_store=backup_store,
+                        unified_msg_origin=self.group_unified_msg_origins.get(gid, ""),
+                        # 尚未开启同步开关时保持与群主在 QQ 内的最新手动头衔同步；已开启后仅补充新入群未备份成员
+                        overwrite_unmodified=(not sync_on),
+                    )
+                    if res.get("ok") and res.get("updated", 0) > 0:
+                        backed_groups += 1
+                        backed_members += int(res.get("updated", 0))
+
+                if backed_groups > 0:
+                    self.logger.info(
+                        f"✅ 已预先缓存备份 {backed_groups} 个群主群共 {backed_members} 名成员的原始 QQ 群专属头衔"
+                    )
+            except Exception as e:
+                self.logger.debug(f"协调 QQ 群专属头衔备份与恢复跳过: {e}")
+
+    async def _persist_title_blacklist_config(self) -> None:
+        """持久化头衔生成黑名单到插件配置及 AstrBot WebUI 配置。"""
+        config = self.plugin_config
+        self.data_manager.set_plugin_config(config)
+        await self.data_manager.save_config(config)
+        if self.config is not None:
+            try:
+                if hasattr(self.config, "__setitem__"):
+                    self.config["llm_title_blocked_users"] = list(config.llm_title_blocked_users)
+                if hasattr(self.config, "save_config"):
+                    res = self.config.save_config()
+                    if hasattr(res, "__await__"):
+                        await res
+            except Exception as e:
+                self.logger.warning(f"同步保存 AstrBot 头衔生成黑名单失败: {e}")
+
+    async def _clear_user_persisted_llm_title(self, group_id: str, user_id: str) -> bool:
+        """清除指定用户在群统计文件中的持久化 LLM 头衔。"""
+        try:
+            group_data = await self.data_manager.get_group_data(group_id)
+            if not group_data:
+                return False
+            changed = False
+            for u in group_data:
+                if str(u.user_id) == str(user_id):
+                    if u.llm_title or u.llm_title_color or u.display_title:
+                        u.llm_title = None
+                        u.llm_title_color = None
+                        u.display_title = None
+                        u.display_title_color = None
+                        u.llm_title_style = None
+                        u.llm_title_updated_date = None
+                        changed = True
+            if changed:
+                await self.data_manager.save_group_data(group_id, group_data)
+            return changed
+        except Exception as e:
+            self.logger.debug(f"清理用户 {user_id} 持久化头衔失败: {e}")
+            return False
+
+    @staticmethod
+    def _is_event_admin(event: AstrMessageEvent) -> bool:
+        is_admin_fn = getattr(event, "is_admin", None)
+        if callable(is_admin_fn):
+            try:
+                return bool(is_admin_fn())
+            except Exception:
+                pass
+        return str(getattr(event, "role", "")).lower() == "admin"
+
+    @staticmethod
+    def _parse_title_blacklist_target(
+        event: AstrMessageEvent,
+        raw_arg: str = "",
+    ) -> tuple[str, bool, bool]:
+        """解析头衔黑名单指令目标，返回 ``(target_uid, is_global_scope, is_self)``。"""
+        sender_id = str(event.get_sender_id() or "").strip()
+        text = str(raw_arg or "").strip()
+        if not text and hasattr(event, "message_str") and event.message_str:
+            parts = event.message_str.split(maxsplit=1)
+            if len(parts) > 1:
+                text = parts[1].strip()
+
+        is_global = False
+        tokens = text.split()
+        filtered_tokens = []
+        for tok in tokens:
+            if tok.lower() in {"全局", "所有群", "global", "all"}:
+                is_global = True
+            else:
+                filtered_tokens.append(tok)
+        rem_text = " ".join(filtered_tokens).strip()
+
+        target_uid = ""
+        # 1) 优先从消息链提取 @ 目标
+        msg_obj = getattr(event, "message_obj", None)
+        msg_chain = getattr(msg_obj, "message", None) or []
+        for comp in msg_chain:
+            qq_val = getattr(comp, "qq", None)
+            if qq_val is not None and str(qq_val).strip() and str(qq_val).strip().lower() != "all":
+                target_uid = str(qq_val).strip()
+                break
+
+        # 2) 从文本提取 QQ 号 / 用户 ID
+        if not target_uid and rem_text:
+            m = re.search(r'qq="?(\d+)"?', rem_text)
+            if m:
+                target_uid = m.group(1)
+            else:
+                cleaned = rem_text.replace("@", "").strip()
+                if cleaned:
+                    target_uid = cleaned
+
+        if not target_uid:
+            target_uid = sender_id
+        return target_uid, is_global, (target_uid == sender_id)
+
+    @filter.command("屏蔽头衔", alias={"不想玩头衔", "关闭我的头衔", "退出头衔"})
+    async def opt_out_llm_title_cmd(self, event: AstrMessageEvent, target_arg: str = ""):
+        """群友自助退出头衔生成与下发（管理员亦可 @他人 代为加入头衔黑名单）"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            target_uid, is_global, is_self = self._parse_title_blacklist_target(event, target_arg)
+            if not target_uid:
+                yield event.plain_result("无法识别目标用户！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if not is_self and not self._is_event_admin(event):
+                prefix = (self._get_wake_prefixes() or ["/"])[0]
+                yield event.plain_result(
+                    f"❌ 仅管理员可将其他群友加入头衔黑名单！\n"
+                    f"💡 若你想关闭自己的头衔，直接发送「{prefix}不想玩头衔」即可。"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            scope_gid = "" if is_global else group_id
+            self.plugin_config.add_title_blocked_user(target_uid, scope_gid)
+            await self._persist_title_blacklist_config()
+            await self._clear_user_persisted_llm_title(group_id, target_uid)
+
+            # 若该成员此前已被插件下发过 QQ 群专属头衔，立即为其恢复备份的原头衔
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+            restored = 0
+            if backup_store is not None:
+                restored = await restore_qq_group_special_titles(
+                    context=self.context,
+                    backup_store=backup_store,
+                    group_id=None if is_global else group_id,
+                    user_ids=[target_uid],
+                    unified_msg_origin="" if is_global else umo,
+                    group_umo_map=self.group_unified_msg_origins,
+                    event=None if is_global else event,
+                )
+
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+            scope_label = "所有群聊" if is_global else "本群"
+            restore_note = "，并已恢复原有 QQ 群专属头衔" if restored > 0 else ""
+            if is_self:
+                yield event.plain_result(
+                    f"✅ 已为你屏蔽{scope_label}的发言榜头衔生成与下发（不影响正常发言统计与排行）{restore_note}。\n"
+                    f"💡 随时发送「{prefix}开启我的头衔」即可重新参与！"
+                )
+            else:
+                yield event.plain_result(
+                    f"✅ 已将用户 {target_uid} 加入{scope_label}头衔生成黑名单{restore_note}！"
+                )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"加入头衔黑名单失败: {e}", exc_info=True)
+            yield event.plain_result("操作失败，请稍后重试！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.command("取消屏蔽头衔", alias={"开启我的头衔", "参与头衔", "恢复我的头衔"})
+    async def opt_in_llm_title_cmd(self, event: AstrMessageEvent, target_arg: str = ""):
+        """群友自助重新开启头衔生成（管理员亦可 @他人 移出头衔黑名单）"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            target_uid, _, is_self = self._parse_title_blacklist_target(event, target_arg)
+            if not target_uid:
+                yield event.plain_result("无法识别目标用户！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if not is_self and not self._is_event_admin(event):
+                yield event.plain_result("❌ 仅管理员可将其他群友移出头衔黑名单！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            removed = self.plugin_config.remove_title_blocked_user(
+                target_uid, group_id, remove_global=True
+            )
+            if removed:
+                await self._persist_title_blacklist_config()
+
+            if is_self:
+                if removed:
+                    yield event.plain_result("✅ 已为你重新开启发言榜头衔功能，下次刷新头衔时将自动为你生成！")
+                else:
+                    yield event.plain_result("💡 你当前不在头衔黑名单中，无需重复开启。")
+            else:
+                if removed:
+                    yield event.plain_result(f"✅ 已将用户 {target_uid} 移出头衔生成黑名单！")
+                else:
+                    yield event.plain_result(f"💡 用户 {target_uid} 当前不在头衔生成黑名单中。")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"移出头衔黑名单失败: {e}", exc_info=True)
+            yield event.plain_result("操作失败，请稍后重试！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.command("头衔黑名单", alias={"查看头衔黑名单"})
+    async def show_title_blacklist_cmd(self, event: AstrMessageEvent):
+        """查看本群当前生效的头衔生成黑名单"""
+        event.should_call_llm(False)
+        group_id = str(event.get_group_id() or "").strip()
+        if not group_id:
+            yield event.plain_result("请在群聊中使用此命令！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+            return
+
+        group_data = await self.data_manager.get_group_data(group_id) or []
+        nick_map = {str(u.user_id): u.nickname for u in group_data}
+        group_scoped: list[str] = []
+        global_scoped: list[str] = []
+        for entry in self.plugin_config.llm_title_blocked_users:
+            scope_grp, uid = self.plugin_config._split_scoped_title_block_entry(entry)
+            if not uid:
+                continue
+            disp = f"{nick_map[uid]} ({uid})" if uid in nick_map else uid
+            if not scope_grp:
+                global_scoped.append(disp)
+            elif self.plugin_config.is_user_title_blocked(uid, group_id):
+                group_scoped.append(disp)
+
+        prefix = (self._get_wake_prefixes() or ["/"])[0]
+        lines = ["🚫 本群头衔生成黑名单（不影响正常发言统计与上榜）", "━━━━━━━━━━━━━━"]
+        if not group_scoped and not global_scoped:
+            lines.append("• 当前暂无成员屏蔽头衔功能")
+        else:
+            if group_scoped:
+                lines.append("• 本群屏蔽：" + "、".join(group_scoped))
+            if global_scoped:
+                lines.append("• 全局屏蔽：" + "、".join(global_scoped))
+        lines.extend([
+            "━━━━━━━━━━━━━━",
+            f"💡 群友自助退出：{prefix}不想玩头衔  |  重新参与：{prefix}开启我的头衔",
+            f"💡 管理员管理：{prefix}屏蔽头衔 @某人  |  {prefix}取消屏蔽头衔 @某人",
+        ])
+        yield event.plain_result("\n".join(lines))
+        async for result in self._yield_stop_command_event(event):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("备份群头衔", alias={"备份专属头衔"})
+    async def manual_backup_qq_titles_cmd(self, event: AstrMessageEvent):
+        """手动备份本群所有未被插件覆盖成员的原始 QQ 群专属头衔"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            res = await snapshot_qq_group_original_titles(
+                context=self.context,
+                group_id=group_id,
+                backup_store=backup_store,
+                unified_msg_origin=umo,
+                event=event,
+                overwrite_unmodified=True,
+            )
+            if not res.get("ok"):
+                reason = res.get("reason", "")
+                if reason in {"admin", "member"}:
+                    yield event.plain_result(
+                        f"⚠️ 备份跳过：机器人在本群身份为「{reason}」（仅机器人为 QQ 群主时才可管理与备份恢复专属头衔）。"
+                    )
+                else:
+                    yield event.plain_result("⚠️ 当前平台不支持 QQ 群专属头衔管理，或机器人非群主。")
+            else:
+                summary = backup_store.get_group_backup_summary(group_id)
+                yield event.plain_result(
+                    f"✅ 本群原始 QQ 群专属头衔备份完成！\n"
+                    f"• 已缓存成员：{summary['total_backed_up']} 人（其中原有专属头衔 {summary['with_nonempty_original']} 人）\n"
+                    f"• 当前正使用插件头衔：{summary['currently_plugin_modified']} 人（受写保护，原头衔不会被覆盖）"
+                )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"手动备份群头衔失败: {e}", exc_info=True)
+            yield event.plain_result("备份失败，请稍后重试！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("恢复群头衔", alias={"恢复原头衔", "还原群头衔"})
+    async def manual_restore_qq_titles_cmd(self, event: AstrMessageEvent):
+        """将本群被插件修改过的 QQ 群专属头衔一键恢复为备份的原头衔"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+            await backup_store.ensure_loaded()
+            pending = backup_store.get_modified_users_in_group(group_id)
+            if not pending:
+                yield event.plain_result("💡 本群当前没有需要恢复的插件下发头衔记录。")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            restored = await restore_qq_group_special_titles(
+                context=self.context,
+                backup_store=backup_store,
+                group_id=group_id,
+                unified_msg_origin=umo,
+                group_umo_map=self.group_unified_msg_origins,
+                event=event,
+            )
+            if restored > 0:
+                yield event.plain_result(
+                    f"✅ 已成功为本群 {restored}/{len(pending)} 名成员恢复原始 QQ 群专属头衔！"
+                )
+            else:
+                yield event.plain_result(
+                    "⚠️ 恢复未成功，请确认机器人在本群仍为 QQ 群主身份且连接正常。"
+                )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"手动恢复群头衔失败: {e}", exc_info=True)
+            yield event.plain_result("恢复失败，请稍后重试！")
             async for result in self._yield_stop_command_event(event):
                 yield result
     

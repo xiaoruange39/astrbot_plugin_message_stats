@@ -202,14 +202,38 @@ class WebPanelMixin:
                     tu = []
                     for u, pc in act_with_period[:group_cfg.rand]:
                         pct = (pc/tm*100) if tm>0 else 0
-                        tu.append({"nickname":u.nickname,"message_count":pc,"title":u.llm_title or u.display_title or "","title_color":u.llm_title_color or u.display_title_color or "","last_date":u.last_date or "","percentage":round(pct,1)})
+                        is_blk = (
+                            group_cfg.is_user_title_blocked(u.user_id, gid)
+                            if hasattr(group_cfg, "is_user_title_blocked")
+                            else False
+                        )
+                        tu.append({
+                            "nickname": u.nickname,
+                            "message_count": pc,
+                            "title": "" if is_blk else (u.llm_title or u.display_title or ""),
+                            "title_color": "" if is_blk else (u.llm_title_color or u.display_title_color or ""),
+                            "last_date": u.last_date or "",
+                            "percentage": round(pct, 1),
+                        })
                 else:
                     act.sort(key=lambda x:x.message_count,reverse=True)
                     tm = sum(u.message_count for u in act)
                     tu = []
                     for u in act[:group_cfg.rand]:
                         pct = (u.message_count/tm*100) if tm>0 else 0
-                        tu.append({"nickname":u.nickname,"message_count":u.message_count,"title":u.llm_title or u.display_title or "","title_color":u.llm_title_color or u.display_title_color or "","last_date":u.last_date or "","percentage":round(pct,1)})
+                        is_blk = (
+                            group_cfg.is_user_title_blocked(u.user_id, gid)
+                            if hasattr(group_cfg, "is_user_title_blocked")
+                            else False
+                        )
+                        tu.append({
+                            "nickname": u.nickname,
+                            "message_count": u.message_count,
+                            "title": "" if is_blk else (u.llm_title or u.display_title or ""),
+                            "title_color": "" if is_blk else (u.llm_title_color or u.display_title_color or ""),
+                            "last_date": u.last_date or "",
+                            "percentage": round(pct, 1),
+                        })
 
                 fp2 = self.data_manager.group_store._get_group_file_path(gid)
                 fs2 = ""

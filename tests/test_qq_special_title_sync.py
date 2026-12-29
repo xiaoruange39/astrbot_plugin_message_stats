@@ -69,12 +69,25 @@ models, qq_title_helper = _load_utils_modules()
 
 
 class _FakeOneBotClient:
-    """模拟 OneBot v11 (CQHttp) 客户端，记录所有 call_action 调用。"""
+    """模拟 OneBot v11 (CQHttp) 客户端，记录所有 call_action 调用并维护模拟群头衔状态。"""
 
-    def __init__(self, bot_qq: int = 10001, role_by_group=None, fail_users=None):
+    def __init__(
+        self,
+        bot_qq: int = 10001,
+        role_by_group=None,
+        fail_users=None,
+        initial_titles=None,
+        member_list_by_group=None,
+    ):
         self.bot_qq = bot_qq
         self.role_by_group = dict(role_by_group or {})
         self.fail_users = set(fail_users or ())
+        self.live_titles = dict(initial_titles or {})
+        self.member_list_by_group = (
+            {int(g): list(uids) for g, uids in member_list_by_group.items()}
+            if member_list_by_group
+            else None
+        )
         self.calls = []
         self.api = SimpleNamespace(call_action=self._call_action)
 
@@ -84,19 +97,46 @@ class _FakeOneBotClient:
             return {"user_id": self.bot_qq, "nickname": "TestBot"}
         if action == "get_group_member_info":
             gid = params["group_id"]
+            uid = params["user_id"]
             role = self.role_by_group.get(gid)
             if isinstance(role, Exception):
                 raise role
             if role is None:
                 raise RuntimeError("group not found")
+            member_role = role if uid == self.bot_qq else "member"
             return {
                 "group_id": gid,
-                "user_id": params["user_id"],
-                "role": role,
+                "user_id": uid,
+                "role": member_role,
+                "title": self.live_titles.get((gid, uid), ""),
             }
+        if action == "get_group_member_list" and self.member_list_by_group is not None:
+            gid = params["group_id"]
+            if gid not in self.member_list_by_group:
+                raise RuntimeError("group not found")
+            role = self.role_by_group.get(gid, "member")
+            result = [
+                {
+                    "group_id": gid,
+                    "user_id": self.bot_qq,
+                    "role": role,
+                    "title": "",
+                }
+            ]
+            for uid in self.member_list_by_group[gid]:
+                result.append(
+                    {
+                        "group_id": gid,
+                        "user_id": uid,
+                        "role": "member",
+                        "title": self.live_titles.get((gid, uid), ""),
+                    }
+                )
+            return result
         if action == "set_group_special_title":
             if params["user_id"] in self.fail_users:
                 raise RuntimeError("ActionFailed: member not found")
+            self.live_titles[(params["group_id"], params["user_id"])] = params["special_title"]
             return {}
         raise AssertionError(f"Unexpected action: {action}")
 
@@ -473,6 +513,343 @@ class TimerManagerTitleSyncIntegrationTests(unittest.TestCase):
             finally:
                 asyncio.run(tm.stop_timer())
                 asyncio.run(dm.flush_all())
+
+
+class QQTitleBackupRestoreAndBlacklistTests(unittest.TestCase):
+    def test_schema_and_i18n_contain_llm_title_blocked_users(self):
+        schema_path = REPO_ROOT / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+        self.assertIn("llm_title_blocked_users", schema)
+        self.assertEqual(schema["llm_title_blocked_users"]["type"], "list")
+        self.assertEqual(schema["llm_title_blocked_users"]["default"], [])
+
+        for locale in ("zh-CN.json", "en-US.json", "ru-RU.json"):
+            i18n_path = REPO_ROOT / ".astrbot-plugin" / "i18n" / locale
+            data = json.loads(i18n_path.read_text(encoding="utf-8-sig"))
+            self.assertIn("llm_title_blocked_users", data["config"])
+            self.assertTrue(data["config"]["llm_title_blocked_users"]["description"])
+            self.assertTrue(data["config"]["llm_title_blocked_users"]["hint"])
+
+    def test_title_blacklist_global_and_group_scoped_matching(self):
+        cfg = models.PluginConfig.from_dict(
+            {
+                "llm_title_blocked_users": [
+                    "10001",
+                    "1081839722:20002",
+                    "napcat:GroupMessage:99887766:30003",
+                ]
+            }
+        )
+        # 全局屏蔽对任意群生效
+        self.assertTrue(cfg.is_user_title_blocked("10001", "1081839722"))
+        self.assertTrue(cfg.is_user_title_blocked("10001", "99887766"))
+        # 单群屏蔽仅对目标群生效
+        self.assertTrue(cfg.is_user_title_blocked("20002", "1081839722"))
+        self.assertFalse(cfg.is_user_title_blocked("20002", "99887766"))
+        self.assertTrue(cfg.is_user_title_blocked("30003", "99887766"))
+        self.assertFalse(cfg.is_user_title_blocked("30003", "1081839722"))
+
+        # 动态增删黑名单与序列化往返
+        self.assertTrue(cfg.add_title_blocked_user("40004", "1081839722"))
+        self.assertFalse(cfg.add_title_blocked_user("40004", "1081839722"))  # 幂等去重
+        self.assertTrue(cfg.is_user_title_blocked("40004", "1081839722"))
+        self.assertFalse(cfg.is_user_title_blocked("40004", "99887766"))
+
+        # 从单群升级为全局黑名单
+        self.assertTrue(cfg.add_title_blocked_user("40004", ""))
+        self.assertTrue(cfg.is_user_title_blocked("40004", "99887766"))
+
+        roundtrip = models.PluginConfig.from_dict(cfg.to_dict())
+        self.assertEqual(roundtrip.llm_title_blocked_users, cfg.llm_title_blocked_users)
+
+        # 移除黑名单
+        self.assertTrue(roundtrip.remove_title_blocked_user("40004", "1081839722", remove_global=True))
+        self.assertFalse(roundtrip.is_user_title_blocked("40004", "1081839722"))
+        self.assertFalse(roundtrip.is_user_title_blocked("40004", "99887766"))
+
+    def test_pre_enable_snapshot_write_lock_multi_refresh_and_full_restore(self):
+        gid = 1081839722
+        client = _FakeOneBotClient(
+            bot_qq=999999,
+            role_by_group={gid: "owner"},
+            initial_titles={
+                (gid, 100001): "元老",
+                (gid, 100002): "",
+                (gid, 100003): "吉祥物",
+            },
+            member_list_by_group={gid: [100001, 100002, 100003]},
+        )
+        context = _make_context([_make_adapter("aiocqhttp", "napcat_main", client)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            backup_path = Path(tmpdir) / "qq_title_backups.json"
+            store = qq_title_helper.QQTitleBackupStore(backup_path)
+
+            # 1) 开启功能前预先缓存全群原头衔
+            snap1 = asyncio.run(
+                qq_title_helper.snapshot_qq_group_original_titles(
+                    context=context,
+                    group_id=str(gid),
+                    backup_store=store,
+                    unified_msg_origin=f"napcat_main:GroupMessage:{gid}",
+                    overwrite_unmodified=True,
+                )
+            )
+            self.assertTrue(snap1["ok"])
+            self.assertEqual(snap1["backed_up"], 3)
+            self.assertEqual(store.get_original_title(gid, "100001"), "元老")
+            self.assertEqual(store.get_original_title(gid, "100002"), "")
+            self.assertEqual(store.get_original_title(gid, "100003"), "吉祥物")
+
+            # 开启前群主在 QQ 内手动改了 100003 的头衔，再次预快照会同步最新原头衔
+            client.live_titles[(gid, 100003)] = "镇群吉祥物"
+            asyncio.run(
+                qq_title_helper.snapshot_qq_group_original_titles(
+                    context=context,
+                    group_id=str(gid),
+                    backup_store=store,
+                    overwrite_unmodified=True,
+                )
+            )
+            self.assertEqual(store.get_original_title(gid, "100003"), "镇群吉祥物")
+
+            # 2) 开启头衔下发：第 1 天为 100001 和 100002 下发插件头衔
+            synced_day1 = asyncio.run(
+                qq_title_helper.sync_qq_group_special_titles(
+                    context=context,
+                    group_id=str(gid),
+                    titles={
+                        "100001": {"title": "首席摸鱼官"},
+                        "100002": {"title": "斗图战神"},
+                    },
+                    backup_store=store,
+                    delay_seconds=0,
+                )
+            )
+            self.assertEqual(synced_day1, 2)
+            self.assertEqual(client.live_titles[(gid, 100001)], "首席摸鱼官")
+            self.assertEqual(client.live_titles[(gid, 100002)], "斗图战神")
+
+            # 3) 第 2 天跨周期再次快照 + 下发新头衔：验证写保护锁绝不把第 1 天的插件头衔覆盖进原头衔备份！
+            reloaded_store = qq_title_helper.QQTitleBackupStore(backup_path)
+            asyncio.run(
+                qq_title_helper.snapshot_qq_group_original_titles(
+                    context=context,
+                    group_id=str(gid),
+                    backup_store=reloaded_store,
+                    overwrite_unmodified=False,
+                )
+            )
+            synced_day2 = asyncio.run(
+                qq_title_helper.sync_qq_group_special_titles(
+                    context=context,
+                    group_id=str(gid),
+                    titles={
+                        "100001": {"title": "今日话唠王"},
+                        "100002": {"title": "深夜潜行者"},
+                    },
+                    backup_store=reloaded_store,
+                    delay_seconds=0,
+                )
+            )
+            self.assertEqual(synced_day2, 2)
+            self.assertEqual(reloaded_store.get_original_title(gid, "100001"), "元老")
+            self.assertEqual(reloaded_store.get_original_title(gid, "100002"), "")
+
+            # 4) 关闭头衔下发开关 -> 自动还原所有曾被插件修改的成员原头衔（未修改的 100003 不产生多余调用）
+            calls_before_restore = len(client.calls)
+            restored = asyncio.run(
+                qq_title_helper.restore_qq_group_special_titles(
+                    context=context,
+                    backup_store=reloaded_store,
+                    delay_seconds=0,
+                )
+            )
+            self.assertEqual(restored, 2)
+            self.assertEqual(client.live_titles[(gid, 100001)], "元老")
+            self.assertEqual(client.live_titles[(gid, 100002)], "")
+            self.assertEqual(client.live_titles[(gid, 100003)], "镇群吉祥物")
+            self.assertFalse(reloaded_store.has_any_plugin_modified())
+
+            restore_set_uids = [
+                p["user_id"]
+                for act, p in client.calls[calls_before_restore:]
+                if act == "set_group_special_title"
+            ]
+            self.assertEqual(sorted(restore_set_uids), [100001, 100002])
+
+    def test_jit_backup_without_prior_snapshot_and_single_user_blacklist_restore(self):
+        gid = 1081839722
+        client = _FakeOneBotClient(
+            bot_qq=999999,
+            role_by_group={gid: "owner"},
+            initial_titles={
+                (gid, 200001): "镇群之宝",
+                (gid, 200002): "",
+            },
+        )
+        context = _make_context([_make_adapter("aiocqhttp", "napcat_main", client)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = qq_title_helper.QQTitleBackupStore(Path(tmpdir) / "qq_title_backups.json")
+
+            # 未提前调用 snapshot，直接首次下发也会先即时备份原头衔
+            synced = asyncio.run(
+                qq_title_helper.sync_qq_group_special_titles(
+                    context=context,
+                    group_id=str(gid),
+                    titles={
+                        "200001": {"title": "赛博剑仙"},
+                        "200002": {"title": "电子幽灵"},
+                    },
+                    backup_store=store,
+                    delay_seconds=0,
+                )
+            )
+            self.assertEqual(synced, 2)
+            self.assertEqual(store.get_original_title(gid, "200001"), "镇群之宝")
+            self.assertEqual(store.get_original_title(gid, "200002"), "")
+
+            # 200001 发送 /不想玩头衔 加入黑名单 -> 单独恢复 200001 的原头衔，不影响 200002
+            restored_one = asyncio.run(
+                qq_title_helper.restore_qq_group_special_titles(
+                    context=context,
+                    backup_store=store,
+                    group_id=str(gid),
+                    user_ids=["200001"],
+                    delay_seconds=0,
+                )
+            )
+            self.assertEqual(restored_one, 1)
+            self.assertEqual(client.live_titles[(gid, 200001)], "镇群之宝")
+            self.assertEqual(client.live_titles[(gid, 200002)], "电子幽灵")
+            self.assertFalse(store.is_plugin_modified(gid, "200001"))
+            self.assertTrue(store.is_plugin_modified(gid, "200002"))
+
+    def test_timer_push_skips_title_blacklisted_user_but_keeps_in_leaderboard(self):
+        pkg_root_name = "astrbot_plugin_message_stats_testpkg"
+        if pkg_root_name not in sys.modules:
+            pkg = ModuleType(pkg_root_name)
+            pkg.__path__ = [str(REPO_ROOT)]
+            sys.modules[pkg_root_name] = pkg
+            utils_pkg = ModuleType(f"{pkg_root_name}.utils")
+            utils_pkg.__path__ = [str(UTILS_DIR)]
+            sys.modules[f"{pkg_root_name}.utils"] = utils_pkg
+
+        def _import_sub(mod_name):
+            full = f"{pkg_root_name}.utils.{mod_name}"
+            if full in sys.modules:
+                return sys.modules[full]
+            spec = importlib.util.spec_from_file_location(
+                full, UTILS_DIR / f"{mod_name}.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            sys.modules[full] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        dm_mod = _import_sub("data_manager")
+        tm_mod = _import_sub("timer_manager")
+        models_mod = _import_sub("models")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            async def _scenario():
+                dm = dm_mod.DataManager(tmpdir)
+                await dm.initialize()
+
+                today = models_mod.MessageDate.from_date(date.today())
+                active_user = models_mod.UserData(user_id="2842560832", nickname="正常玩头衔群友")
+                active_user.add_message(today)
+
+                opted_out_user = models_mod.UserData(user_id="3970706156", nickname="不想玩头衔群友")
+                opted_out_user.add_message(today)
+                opted_out_user.add_message(today)
+                opted_out_user.llm_title = "历史残留头衔"
+                opted_out_user.llm_title_color = "#EF4444"
+
+                await dm.save_group_data("1081839722", [active_user, opted_out_user])
+
+                fake_img = Path(tmpdir) / "rank.png"
+                fake_img.write_bytes(b"PNG")
+                captured_render_args = {}
+
+                async def _fake_gen_rank_img(
+                    users,
+                    group_info,
+                    title,
+                    current_user_id="0",
+                    token_usage=None,
+                    titles=None,
+                    **kwargs,
+                ):
+                    captured_render_args["users"] = list(users)
+                    captured_render_args["titles_map"] = dict(titles or {})
+                    return str(fake_img)
+
+                img_gen = SimpleNamespace(generate_rank_image=_fake_gen_rank_img)
+
+                client = _FakeOneBotClient(
+                    bot_qq=999999,
+                    role_by_group={1081839722: "owner"},
+                    initial_titles={(1081839722, 2842560832): "老群员"},
+                )
+                context = _make_context([_make_adapter("aiocqhttp", "napcat_main", client)])
+                context.send_message = AsyncMock(return_value=True)
+
+                tm = tm_mod.TimerManager(
+                    dm,
+                    img_gen,
+                    context=context,
+                    group_unified_msg_origins={"1081839722": "napcat_main:GroupMessage:1081839722"},
+                )
+                try:
+                    cfg = models_mod.PluginConfig.from_dict(
+                        {
+                            "llm_enabled": True,
+                            "llm_sync_qq_title": True,
+                            "llm_title_blocked_users": ["1081839722:3970706156"],
+                            "timer_rank_type": "daily",
+                        }
+                    )
+                    captured_llm_uids = []
+
+                    async def _fake_analyze(self_analyzer, users, *args, **kwargs):
+                        captured_llm_uids.extend(str(u.user_id) for u in users)
+                        return (
+                            {"2842560832": {"title": "摸鱼大仙", "color": "#3B82F6"}},
+                            {"total_tokens": 8},
+                        )
+
+                    with patch.object(tm_mod.LLMAnalyzer, "analyze_users", new=_fake_analyze):
+                        ok = await tm._push_to_group("1081839722", cfg, "daily")
+
+                    self.assertTrue(ok)
+                    # 1) 黑名单成员绝不送入 LLM 分析
+                    self.assertEqual(captured_llm_uids, ["2842560832"])
+                    # 2) 黑名单成员依然正常出现在排行榜列表中（发言统计不受影响），但绝不展示头衔
+                    rendered_by_uid = {u.user_id: u for u in captured_render_args["users"]}
+                    self.assertIn("3970706156", rendered_by_uid)
+                    self.assertIn("2842560832", rendered_by_uid)
+                    self.assertIsNone(rendered_by_uid["3970706156"].display_title)
+                    self.assertNotIn("3970706156", captured_render_args["titles_map"])
+                    self.assertEqual(
+                        captured_render_args["titles_map"].get("2842560832", {}).get("title"),
+                        "摸鱼大仙",
+                    )
+                    # 3) 仅向非黑名单成员下发 QQ 群专属头衔，且自动备份了其原头衔 "老群员"
+                    set_calls = [p for act, p in client.calls if act == "set_group_special_title"]
+                    self.assertEqual(len(set_calls), 1)
+                    self.assertEqual(set_calls[0]["user_id"], 2842560832)
+                    self.assertEqual(
+                        dm.qq_title_backup_store.get_original_title("1081839722", "2842560832"),
+                        "老群员",
+                    )
+                finally:
+                    await tm.stop_timer()
+                    await dm.flush_all()
+
+            asyncio.run(_scenario())
 
 
 if __name__ == "__main__":

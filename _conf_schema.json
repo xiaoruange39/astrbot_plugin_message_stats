@@ -961,7 +961,16 @@
   "llm_sync_qq_title": {
     "type": "bool",
     "description": "同步下发头衔到 QQ 群专属头衔",
-    "hint": "开启后，在为群成员生成新头衔时，同步通过 OneBot v11（aiocqhttp，如 NapCat/Lagrange）将头衔下发为群友真实的 QQ 群专属头衔。仅在机器人是该 QQ 群群主时生效（非群主或非 OneBot 平台会自动跳过）。",
+    "hint": "开启后，在为群成员生成新头衔时，同步通过 OneBot v11（aiocqhttp，如 NapCat/Lagrange）将头衔下发为群友真实的 QQ 群专属头衔（仅机器人是 QQ 群主时生效）。插件会在开启前及每次首次下发前自动缓存备份成员原有的群专属头衔，后续关闭本开关（或发送 /恢复群头衔）时会自动无损还原原头衔。",
     "default": false
+  },
+  "llm_title_blocked_users": {
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "description": "头衔生成黑名单（不参与头衔生成与下发）",
+    "hint": "在此列表中的成员仍正常统计发言次数与上榜，但不会为其生成或展示 LLM 头衔，也不会下发 QQ 群专属头衔（若此前已下发过插件头衔，会自动恢复其原头衔）。支持填纯用户ID（所有群生效，如 123456）或 群号:用户ID（仅指定群生效，如 1081839722:123456）；群友也可在群内发送 /不想玩头衔 自助退出。",
+    "default": []
   }
 }

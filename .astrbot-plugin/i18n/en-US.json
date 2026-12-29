@@ -135,7 +135,11 @@
     },
     "llm_sync_qq_title": {
       "description": "Sync titles to QQ group special titles",
-      "hint": "When enabled, newly generated LLM titles are also assigned to group members as real QQ group special titles via OneBot v11 (aiocqhttp, e.g. NapCat/Lagrange). Only works when the bot is the QQ group owner (automatically skipped otherwise)."
+      "hint": "When enabled, newly generated LLM titles are also assigned to group members as real QQ group special titles via OneBot v11 (aiocqhttp, e.g. NapCat/Lagrange) when the bot is the QQ group owner. Original QQ special titles are automatically backed up beforehand and restored when this toggle is turned off."
+    },
+    "llm_title_blocked_users": {
+      "description": "Title generation blacklist (opt-out from LLM titles)",
+      "hint": "Members listed here still have their messages counted and appear on leaderboards, but will not receive LLM titles or QQ group special titles (any previously assigned plugin title is automatically restored to their original QQ title). Supports plain user_id (all groups) or group_id:user_id (single group); members can also send /不想玩头衔 in chat to opt out."
     }
   }
 }

@@ -1,24 +1,29 @@
-"""QQ 群专属头衔同步辅助模块（OneBot v11 / aiocqhttp）
+"""QQ 群专属头衔同步、原始头衔备份与恢复辅助模块（OneBot v11 / aiocqhttp）
 
 在插件通过 LLM 为群成员生成新头衔时，通过 AstrBot 的 aiocqhttp 平台适配器
 调用 OneBot v11 标准接口 `set_group_special_title`，将新头衔同步下发为群友真实的
-QQ 群专属头衔。
+QQ 群专属头衔；同时支持在启用/下发前自动备份成员原有专属头衔，并在关闭该功能或
+成员加入「头衔生成黑名单」时自动恢复其原始专属头衔。
 
 限制与保护：
 - 仅支持 OneBot v11（`aiocqhttp`，如 NapCat、Lagrange、LLOneBot 等）协议平台；
   QQ 官方 Bot、Telegram、Discord、飞书等平台会自动跳过。
-- QQ 仅允许 **群主（role == "owner"）** 设置群成员专属头衔；下发前会先通过
+- QQ 仅允许 **群主（role == "owner"）** 设置群成员专属头衔；下发与恢复前均先通过
   `get_group_member_info` 校验机器人自身在该群的身份，非群主自动跳过，避免无效请求。
-- 自动清洗控制字符并按 QQ 专属头衔长度上限（最多 6 个汉字 / 12 半角宽度 / 18 UTF-8 字节）
-  安全截断，且绝不下发空字符串（OneBot 中空字符串代表删除头衔）。
+- 原始头衔备份具备写保护锁：一旦某成员被插件写入过新头衔（`plugin_modified=True`），
+  在恢复回原头衔之前绝不覆盖其备份的 `original_title`，防止次日刷新时把插件生成的头衔误当成原头衔。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
 import unicodedata
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from astrbot.api import logger
 
@@ -111,6 +116,268 @@ def normalize_qq_special_title(raw_title: Any) -> str:
         chars.pop()
 
     return "".join(chars).strip()
+
+
+def _extract_member_special_title(member_info: Any) -> str:
+    """从 OneBot 群成员信息字典提取当前专属头衔（无头衔时返回 ``""``）。"""
+    if not isinstance(member_info, dict):
+        return ""
+    raw = member_info.get("title")
+    if raw is None:
+        raw = member_info.get("special_title", "")
+    return _CONTROL_CHARS_RE.sub("", str(raw or "")).strip()
+
+
+class QQTitleBackupStore:
+    """持久化管理各 QQ 群成员在插件介入前的原始专属头衔备份。
+
+    存储结构::
+
+        {
+          "version": 1,
+          "groups": {
+            "<group_id>": {
+              "backed_up_at": "2026-12-30T04:20:00",
+              "users": {
+                "<user_id>": {
+                  "original_title": "元老",
+                  "plugin_modified": true,
+                  "last_synced_title": "首席摸鱼官",
+                  "updated_at": "2026-12-30T04:25:00"
+                }
+              }
+            }
+          }
+        }
+    """
+
+    def __init__(self, path: Union[str, Path]):
+        p = Path(path)
+        if p.suffix.lower() != ".json":
+            p = p / "qq_title_backups.json"
+        self.file_path: Path = p
+        self._lock = asyncio.Lock()
+        self._loaded = False
+        self._data: Dict[str, Any] = {"version": 1, "groups": {}}
+
+    @staticmethod
+    def _norm_gid(group_id: Any) -> str:
+        qq_gid = _extract_qq_group_id(group_id)
+        if qq_gid is not None:
+            return str(qq_gid)
+        return normalize_group_id(group_id)
+
+    @staticmethod
+    def _norm_uid(user_id: Any) -> str:
+        return str(user_id or "").strip()
+
+    def _load_sync(self) -> None:
+        if not self.file_path.is_file():
+            self._data = {"version": 1, "groups": {}}
+            self._loaded = True
+            return
+        try:
+            raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("groups"), dict):
+                self._data = raw
+            else:
+                self._data = {"version": 1, "groups": {}}
+        except Exception as e:
+            logger.warning(f"读取 QQ 群原头衔备份文件失败，将重新初始化备份表: {e}")
+            self._data = {"version": 1, "groups": {}}
+        self._loaded = True
+
+    def _save_sync(self) -> None:
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.file_path.with_suffix(".json.tmp")
+        payload = json.dumps(self._data, ensure_ascii=False, indent=2)
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(str(tmp_path), str(self.file_path))
+
+    async def ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        async with self._lock:
+            if not self._loaded:
+                await asyncio.to_thread(self._load_sync)
+
+    async def save(self) -> None:
+        async with self._lock:
+            if not self._loaded:
+                await asyncio.to_thread(self._load_sync)
+            await asyncio.to_thread(self._save_sync)
+
+    def _get_user_entry(self, group_id: Any, user_id: Any) -> Optional[Dict[str, Any]]:
+        gid = self._norm_gid(group_id)
+        uid = self._norm_uid(user_id)
+        grp = self._data.get("groups", {}).get(gid)
+        if not isinstance(grp, dict):
+            return None
+        users = grp.get("users")
+        if not isinstance(users, dict):
+            return None
+        entry = users.get(uid)
+        return entry if isinstance(entry, dict) else None
+
+    def has_backup_for_user(self, group_id: Any, user_id: Any) -> bool:
+        return self._get_user_entry(group_id, user_id) is not None
+
+    def is_plugin_modified(self, group_id: Any, user_id: Any) -> bool:
+        entry = self._get_user_entry(group_id, user_id)
+        return bool(entry and entry.get("plugin_modified"))
+
+    def get_original_title(self, group_id: Any, user_id: Any) -> Optional[str]:
+        entry = self._get_user_entry(group_id, user_id)
+        if entry is None:
+            return None
+        return str(entry.get("original_title", "") or "")
+
+    def record_original_title(
+        self,
+        group_id: Any,
+        user_id: Any,
+        original_title: Any,
+        *,
+        overwrite_unmodified: bool = True,
+    ) -> bool:
+        """记录群成员在被插件修改前的原始 QQ 专属头衔。
+
+        若该成员当前处于 ``plugin_modified == True`` 状态（身上戴着插件下发的头衔），
+        绝不覆盖已备份的 ``original_title``。
+        """
+        gid = self._norm_gid(group_id)
+        uid = self._norm_uid(user_id)
+        if not gid or not uid:
+            return False
+
+        clean_orig = _CONTROL_CHARS_RE.sub("", str(original_title or "")).strip()
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        groups = self._data.setdefault("groups", {})
+        grp = groups.setdefault(gid, {"backed_up_at": now_iso, "users": {}})
+        users = grp.setdefault("users", {})
+        existing = users.get(uid)
+
+        if isinstance(existing, dict):
+            if existing.get("plugin_modified"):
+                return False
+            if not overwrite_unmodified:
+                return False
+            if existing.get("original_title", "") == clean_orig:
+                return False
+            existing["original_title"] = clean_orig
+            existing["updated_at"] = now_iso
+            grp["backed_up_at"] = now_iso
+            return True
+
+        users[uid] = {
+            "original_title": clean_orig,
+            "plugin_modified": False,
+            "last_synced_title": "",
+            "updated_at": now_iso,
+        }
+        grp["backed_up_at"] = now_iso
+        return True
+
+    def mark_plugin_synced(
+        self,
+        group_id: Any,
+        user_id: Any,
+        synced_title: str,
+        fallback_original_title: str = "",
+    ) -> None:
+        """标记该成员的 QQ 群专属头衔已被插件修改，锁定其 ``original_title`` 备份。"""
+        gid = self._norm_gid(group_id)
+        uid = self._norm_uid(user_id)
+        if not gid or not uid:
+            return
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        groups = self._data.setdefault("groups", {})
+        grp = groups.setdefault(gid, {"backed_up_at": now_iso, "users": {}})
+        users = grp.setdefault("users", {})
+        existing = users.get(uid)
+        if not isinstance(existing, dict):
+            users[uid] = {
+                "original_title": _CONTROL_CHARS_RE.sub("", str(fallback_original_title or "")).strip(),
+                "plugin_modified": True,
+                "last_synced_title": synced_title,
+                "updated_at": now_iso,
+            }
+        else:
+            existing["plugin_modified"] = True
+            existing["last_synced_title"] = synced_title
+            existing["updated_at"] = now_iso
+
+    def mark_restored(self, group_id: Any, user_id: Any) -> None:
+        """标记该成员的原始 QQ 群专属头衔已恢复完成，解除写保护锁。"""
+        entry = self._get_user_entry(group_id, user_id)
+        if entry is not None:
+            entry["plugin_modified"] = False
+            entry["last_synced_title"] = ""
+            entry["updated_at"] = datetime.now().isoformat(timespec="seconds")
+
+    def has_any_plugin_modified(self) -> bool:
+        return bool(self.get_modified_groups())
+
+    def get_modified_groups(self) -> List[str]:
+        result: List[str] = []
+        for gid, grp in (self._data.get("groups") or {}).items():
+            if not isinstance(grp, dict):
+                continue
+            users = grp.get("users") or {}
+            if any(isinstance(info, dict) and info.get("plugin_modified") for info in users.values()):
+                result.append(str(gid))
+        return result
+
+    def get_modified_users_in_group(
+        self,
+        group_id: Any,
+        only_user_ids: Optional[Iterable[Any]] = None,
+    ) -> List[Tuple[str, str, str]]:
+        """返回指定群内所有待恢复的 ``(user_id, original_title, last_synced_title)`` 列表。"""
+        gid = self._norm_gid(group_id)
+        grp = (self._data.get("groups") or {}).get(gid)
+        if not isinstance(grp, dict):
+            return []
+        filter_set: Optional[Set[str]] = None
+        if only_user_ids is not None:
+            filter_set = {str(u).strip() for u in only_user_ids if str(u).strip()}
+
+        items: List[Tuple[str, str, str]] = []
+        for uid, info in (grp.get("users") or {}).items():
+            if not isinstance(info, dict) or not info.get("plugin_modified"):
+                continue
+            uid_str = str(uid).strip()
+            if filter_set is not None and uid_str not in filter_set:
+                continue
+            items.append(
+                (
+                    uid_str,
+                    str(info.get("original_title", "") or ""),
+                    str(info.get("last_synced_title", "") or ""),
+                )
+            )
+        return items
+
+    def get_group_backup_summary(self, group_id: Any) -> Dict[str, int]:
+        gid = self._norm_gid(group_id)
+        grp = (self._data.get("groups") or {}).get(gid)
+        users = (grp.get("users") if isinstance(grp, dict) else None) or {}
+        total = 0
+        nonempty = 0
+        modified = 0
+        for info in users.values():
+            if not isinstance(info, dict):
+                continue
+            total += 1
+            if str(info.get("original_title", "") or "").strip():
+                nonempty += 1
+            if info.get("plugin_modified"):
+                modified += 1
+        return {
+            "total_backed_up": total,
+            "with_nonempty_original": nonempty,
+            "currently_plugin_modified": modified,
+        }
 
 
 def _get_event_platform_name(event: Any) -> str:
@@ -209,17 +476,7 @@ def resolve_aiocqhttp_clients(
     unified_msg_origin: str = "",
     event: Any = None,
 ) -> List[Any]:
-    """解析可用于当前群聊的 OneBot v11（aiocqhttp）底层客户端列表。
-
-    优先级与平台隔离规则：
-    1. 若传入了 ``event``：直接检查事件所属平台。若明确不是 ``aiocqhttp``，立即返回空列表，
-       绝不误调其他平台或其他机器人的接口。
-    2. 若传入了 ``unified_msg_origin``（格式 ``platform_id:MessageType:session_id``）：
-       优先通过 ``context.get_platform_inst(platform_id)`` 精确匹配平台实例；若找到了实例但
-       其类型不是 ``aiocqhttp``（例如 Discord 的频道 ID 也是纯数字），立即返回空列表。
-    3. 若缺少 ``unified_msg_origin`` 或按 ``platform_id`` 未命中任何实例，则回退遍历
-       ``context.platform_manager`` 中所有 ``aiocqhttp`` 适配器客户端。
-    """
+    """解析可用于当前群聊的 OneBot v11（aiocqhttp）底层客户端列表。"""
     if event is not None:
         ev_platform = _get_event_platform_name(event)
         if ev_platform and ev_platform != AIOCQHTTP_PLATFORM_NAME:
@@ -275,7 +532,8 @@ def resolve_aiocqhttp_clients(
                 if adapter_type is not None:
                     legacy_adapter = get_platform(adapter_type)
                     client = _extract_client_from_adapter(legacy_adapter)
-                    if client is not None:
+                    client_ok = client is not None
+                    if client_ok:
                         clients.append(client)
             except Exception:
                 pass
@@ -296,12 +554,7 @@ async def _call_onebot_action(client: Any, action: str, **params: Any) -> Any:
 
 
 def _expand_client_connections(client: Any, event: Any = None) -> List[Tuple[Any, Optional[str], Dict[str, Any]]]:
-    """展开单个 CQHttp 客户端上的连接候选 ``(client, known_self_id, extra_call_params)``。
-
-    绝大多数部署下每个 AiocqhttpAdapter 仅连接 1 个协议端，``extra_call_params`` 为空字典；
-    当同一反向 WS 端口接入了多个协议端（``len(_wsr_api_clients) > 1``）且无 ``event`` 上下文时，
-    按 ``self_id`` 逐一指定，避免 aiocqhttp 无法路由而抛出 ``ApiNotAvailable``。
-    """
+    """展开单个 CQHttp 客户端上的连接候选 ``(client, known_self_id, extra_call_params)``。"""
     event_self_id: Optional[str] = None
     if event is not None:
         get_self_id = getattr(event, "get_self_id", None)
@@ -344,6 +597,15 @@ def _unwrap_onebot_dict(resp: Any) -> Dict[str, Any]:
     return resp
 
 
+def _unwrap_onebot_list(resp: Any) -> List[Dict[str, Any]]:
+    """兼容直接返回列表或包裹在 ``{"data": [...]}`` 中的 OneBot 列表响应。"""
+    if isinstance(resp, list):
+        return [item for item in resp if isinstance(item, dict)]
+    if isinstance(resp, dict) and isinstance(resp.get("data"), list):
+        return [item for item in resp["data"] if isinstance(item, dict)]
+    return []
+
+
 async def _resolve_bot_self_id(
     client: Any,
     known_self_id: Optional[str],
@@ -382,6 +644,204 @@ async def _check_bot_group_role(
     return str(member_info.get("role") or "").strip().lower()
 
 
+async def _find_owner_onebot_client(
+    context: Any,
+    qq_group_id: int,
+    unified_msg_origin: str = "",
+    event: Any = None,
+) -> Tuple[Any, Optional[int], Dict[str, Any], str]:
+    """定位在目标 QQ 群拥有群主权限的 OneBot 客户端 ``(client, bot_uid, extra_params, last_seen_role)``。"""
+    clients = resolve_aiocqhttp_clients(
+        context=context,
+        unified_msg_origin=unified_msg_origin,
+        event=event,
+    )
+    if not clients:
+        return None, None, {}, "no_client"
+
+    last_seen_role = ""
+    for client in clients:
+        for cand_client, known_sid, extra_params in _expand_client_connections(client, event=event):
+            try:
+                bot_uid = await _resolve_bot_self_id(cand_client, known_sid, extra_params)
+                if bot_uid is None:
+                    logger.debug(f"群 {qq_group_id} 无法获取机器人自身 QQ 号，跳过当前客户端")
+                    continue
+                role = await _check_bot_group_role(cand_client, qq_group_id, bot_uid, extra_params)
+                if role == "owner":
+                    return cand_client, bot_uid, extra_params, "owner"
+                if role:
+                    last_seen_role = role
+            except Exception as e:
+                logger.debug(f"校验群 {qq_group_id} 机器人群主权限失败: {e}")
+
+    return None, None, {}, last_seen_role
+
+
+async def snapshot_qq_group_original_titles(
+    context: Any = None,
+    group_id: Any = "",
+    backup_store: Optional[QQTitleBackupStore] = None,
+    unified_msg_origin: str = "",
+    event: Any = None,
+    overwrite_unmodified: bool = True,
+) -> Dict[str, Any]:
+    """在开启或执行头衔同步前，主动拉取并缓存目标 QQ 群成员的原始专属头衔。
+
+    仅在机器人在该群身份为 **群主（owner）** 时拉取备份；已被插件修改且尚未恢复的成员
+    （`plugin_modified=True`）会自动跳过，绝不覆盖其早期备份的原头衔。
+    """
+    if backup_store is None:
+        return {"ok": False, "reason": "no_store", "backed_up": 0}
+
+    raw_gid_str = normalize_group_id(group_id)
+    effective_umo = str(unified_msg_origin or "").strip()
+    if not effective_umo and ":" in raw_gid_str:
+        effective_umo = raw_gid_str
+
+    qq_group_id = _extract_qq_group_id(raw_gid_str)
+    if qq_group_id is None:
+        return {"ok": False, "reason": "not_qq_group", "backed_up": 0}
+
+    owner_client, bot_uid, extra_params, last_role = await _find_owner_onebot_client(
+        context=context,
+        qq_group_id=qq_group_id,
+        unified_msg_origin=effective_umo,
+        event=event,
+    )
+    if owner_client is None:
+        return {"ok": False, "reason": last_role or "not_owner", "backed_up": 0}
+
+    await backup_store.ensure_loaded()
+    try:
+        raw_members = await _call_onebot_action(
+            owner_client,
+            "get_group_member_list",
+            group_id=qq_group_id,
+            no_cache=True,
+            **extra_params,
+        )
+        members = _unwrap_onebot_list(raw_members)
+    except Exception as e:
+        logger.debug(f"拉取群 {qq_group_id} 成员列表备份原头衔失败: {e}")
+        return {"ok": False, "reason": "api_error", "backed_up": 0}
+
+    changed_count = 0
+    total_recorded = 0
+    skipped_modified = 0
+    for m in members:
+        uid_val = m.get("user_id")
+        if not _is_valid_qq_id(uid_val):
+            continue
+        if bot_uid is not None and int(str(uid_val).strip()) == bot_uid:
+            continue
+        uid_str = str(uid_val).strip()
+        if backup_store.is_plugin_modified(qq_group_id, uid_str):
+            skipped_modified += 1
+            continue
+        orig_title = _extract_member_special_title(m)
+        if backup_store.record_original_title(
+            qq_group_id,
+            uid_str,
+            orig_title,
+            overwrite_unmodified=overwrite_unmodified,
+        ):
+            changed_count += 1
+        total_recorded += 1
+
+    if changed_count > 0:
+        await backup_store.save()
+
+    return {
+        "ok": True,
+        "group_id": str(qq_group_id),
+        "backed_up": total_recorded,
+        "updated": changed_count,
+        "skipped_modified": skipped_modified,
+    }
+
+
+async def _ensure_targets_backed_up_before_sync(
+    owner_client: Any,
+    qq_group_id: int,
+    bot_uid: Optional[int],
+    pending_items: List[Tuple[int, str]],
+    backup_store: QQTitleBackupStore,
+    extra_params: Dict[str, Any],
+) -> None:
+    """在下发新头衔前，确保所有尚未被插件接管的成员先完成原头衔缓存备份并落盘。"""
+    await backup_store.ensure_loaded()
+    unmodified_uids = [
+        target_uid
+        for target_uid, _ in pending_items
+        if not backup_store.is_plugin_modified(qq_group_id, target_uid)
+    ]
+    if not unmodified_uids:
+        return
+
+    changed = False
+    need_single_lookup = list(unmodified_uids)
+
+    # 待备份人数较多时优先一次性调用 get_group_member_list 批量备份全群原头衔
+    if len(unmodified_uids) > 3:
+        try:
+            raw_members = await _call_onebot_action(
+                owner_client,
+                "get_group_member_list",
+                group_id=qq_group_id,
+                no_cache=True,
+                **extra_params,
+            )
+            members = _unwrap_onebot_list(raw_members)
+            if members:
+                seen_uids: Set[int] = set()
+                for m in members:
+                    uid_val = m.get("user_id")
+                    if not _is_valid_qq_id(uid_val):
+                        continue
+                    uid_int = int(str(uid_val).strip())
+                    if bot_uid is not None and uid_int == bot_uid:
+                        continue
+                    seen_uids.add(uid_int)
+                    orig_title = _extract_member_special_title(m)
+                    if backup_store.record_original_title(
+                        qq_group_id,
+                        str(uid_int),
+                        orig_title,
+                        overwrite_unmodified=True,
+                    ):
+                        changed = True
+                need_single_lookup = [u for u in unmodified_uids if u not in seen_uids]
+        except Exception as e:
+            logger.debug(f"批量拉取群 {qq_group_id} 原头衔备份回退至逐人查询: {e}")
+
+    for target_uid in need_single_lookup:
+        try:
+            member_info = _unwrap_onebot_dict(
+                await _call_onebot_action(
+                    owner_client,
+                    "get_group_member_info",
+                    group_id=qq_group_id,
+                    user_id=target_uid,
+                    no_cache=True,
+                    **extra_params,
+                )
+            )
+            orig_title = _extract_member_special_title(member_info)
+            if backup_store.record_original_title(
+                qq_group_id,
+                str(target_uid),
+                orig_title,
+                overwrite_unmodified=True,
+            ):
+                changed = True
+        except Exception as e:
+            logger.debug(f"下发前查询群 {qq_group_id} 成员 {target_uid} 原头衔失败: {e}")
+
+    if changed:
+        await backup_store.save()
+
+
 async def sync_qq_group_special_titles(
     context: Any = None,
     group_id: Any = "",
@@ -390,23 +850,12 @@ async def sync_qq_group_special_titles(
     event: Any = None,
     blocked_users: Optional[Iterable[Any]] = None,
     delay_seconds: float = 0.2,
+    backup_store: Optional[QQTitleBackupStore] = None,
 ) -> int:
-    """将新生成的头衔同步下发为 QQ 群成员专属头衔。
+    """将新生成的头衔同步下发为 QQ 群成员专属头衔（下发前自动备份原有头衔）。
 
     仅在 OneBot v11（`aiocqhttp`）平台且机器人在该群的身份为 **群主（owner）** 时执行下发；
     任何异常均在内部捕获并记录日志，不会中断排行榜生成与推送主流程。
-
-    Args:
-        context: AstrBot ``Context`` 对象。
-        group_id: 群号（或含群号的会话标识）。
-        titles: 本次新生成的头衔映射 ``{user_id: {"title": ..., "color": ...}}`` 或 ``{user_id: "头衔"}``。
-        unified_msg_origin: 群组对应的 ``unified_msg_origin``（定时推送无 ``event`` 时用于定位适配器）。
-        event: 可选的消息事件对象（手动命令触发时传入）。
-        blocked_users: 屏蔽用户 ID 集合/列表。
-        delay_seconds: 批量下发时相邻请求之间的间隔秒数，防止触发 QQ 频率风控。
-
-    Returns:
-        成功下发头衔的群成员人数。
     """
     if not titles or not isinstance(titles, dict):
         return 0
@@ -438,40 +887,16 @@ async def sync_qq_group_special_titles(
     if not pending_items:
         return 0
 
-    clients = resolve_aiocqhttp_clients(
+    owner_client, bot_uid, owner_extra_params, last_seen_role = await _find_owner_onebot_client(
         context=context,
+        qq_group_id=qq_group_id,
         unified_msg_origin=effective_umo,
         event=event,
     )
-    if not clients:
-        logger.debug(f"群 {qq_group_id} 未匹配到 aiocqhttp(OneBot v11) 平台客户端，跳过专属头衔下发")
-        return 0
-
-    owner_client: Any = None
-    owner_extra_params: Dict[str, Any] = {}
-    last_seen_role = ""
-
-    for client in clients:
-        for cand_client, known_sid, extra_params in _expand_client_connections(client, event=event):
-            try:
-                bot_uid = await _resolve_bot_self_id(cand_client, known_sid, extra_params)
-                if bot_uid is None:
-                    logger.debug(f"群 {qq_group_id} 无法获取机器人自身 QQ 号，跳过当前客户端")
-                    continue
-                role = await _check_bot_group_role(cand_client, qq_group_id, bot_uid, extra_params)
-                if role == "owner":
-                    owner_client = cand_client
-                    owner_extra_params = extra_params
-                    break
-                if role:
-                    last_seen_role = role
-            except Exception as e:
-                logger.debug(f"校验群 {qq_group_id} 机器人群主权限失败: {e}")
-        if owner_client is not None:
-            break
-
     if owner_client is None:
-        if last_seen_role:
+        if last_seen_role == "no_client":
+            logger.debug(f"群 {qq_group_id} 未匹配到 aiocqhttp(OneBot v11) 平台客户端，跳过专属头衔下发")
+        elif last_seen_role:
             logger.warning(
                 f"群 {qq_group_id} 中机器人身份为 '{last_seen_role}'（仅 QQ 群主可设置专属头衔），"
                 f"已跳过本次 {len(pending_items)} 人的群头衔同步"
@@ -481,6 +906,17 @@ async def sync_qq_group_special_titles(
                 f"群 {qq_group_id} 未能确认机器人具有 QQ 群主权限，已跳过本次 {len(pending_items)} 人的群头衔同步"
             )
         return 0
+
+    # 下发前先缓存备份原头衔，确保后续关闭或拉黑可无损恢复
+    if backup_store is not None:
+        await _ensure_targets_backed_up_before_sync(
+            owner_client=owner_client,
+            qq_group_id=qq_group_id,
+            bot_uid=bot_uid,
+            pending_items=pending_items,
+            backup_store=backup_store,
+            extra_params=owner_extra_params,
+        )
 
     success_count = 0
     fail_count = 0
@@ -498,6 +934,8 @@ async def sync_qq_group_special_titles(
                 **owner_extra_params,
             )
             success_count += 1
+            if backup_store is not None:
+                backup_store.mark_plugin_synced(qq_group_id, str(target_uid), special_title)
         except Exception as e:
             fail_count += 1
             logger.warning(
@@ -507,6 +945,9 @@ async def sync_qq_group_special_titles(
         if delay_seconds > 0 and idx + 1 < total:
             await asyncio.sleep(delay_seconds)
 
+    if backup_store is not None and success_count > 0:
+        await backup_store.save()
+
     if fail_count:
         logger.info(
             f"✅ QQ 群 {qq_group_id} 专属头衔同步完成: 成功 {success_count}/{total} 人（失败 {fail_count} 人）"
@@ -515,3 +956,106 @@ async def sync_qq_group_special_titles(
         logger.info(f"✅ QQ 群 {qq_group_id} 专属头衔同步完成: 成功 {success_count}/{total} 人")
 
     return success_count
+
+
+async def restore_qq_group_special_titles(
+    context: Any = None,
+    backup_store: Optional[QQTitleBackupStore] = None,
+    group_id: Any = None,
+    user_ids: Optional[Iterable[Any]] = None,
+    unified_msg_origin: str = "",
+    group_umo_map: Optional[Dict[str, str]] = None,
+    event: Any = None,
+    delay_seconds: float = 0.2,
+) -> int:
+    """将插件曾修改过的 QQ 群成员专属头衔恢复为备份的原头衔（原无头衔则清空还原）。
+
+    Args:
+        context: AstrBot ``Context`` 对象。
+        backup_store: 原始头衔备份存储实例。
+        group_id: 指定要恢复的群号；为 ``None`` 时自动遍历所有存在待恢复记录的群聊。
+        user_ids: 可选的目标用户 ID 列表（如仅恢复刚加入头衔黑名单的某位群友）。
+        unified_msg_origin: 当前会话标识。
+        group_umo_map: 群号到 ``unified_msg_origin`` 的映射字典。
+        event: 可选消息事件对象。
+        delay_seconds: 批量恢复间隔秒数。
+
+    Returns:
+        成功恢复原头衔的成员总人数。
+    """
+    if backup_store is None:
+        return 0
+
+    await backup_store.ensure_loaded()
+    if group_id is not None and str(group_id).strip():
+        target_groups = [str(group_id).strip()]
+    else:
+        target_groups = backup_store.get_modified_groups()
+
+    if not target_groups:
+        return 0
+
+    restored_total = 0
+    for gid_raw in target_groups:
+        qq_group_id = _extract_qq_group_id(gid_raw)
+        if qq_group_id is None:
+            continue
+        modified_entries = backup_store.get_modified_users_in_group(
+            qq_group_id, only_user_ids=user_ids
+        )
+        if not modified_entries:
+            continue
+
+        eff_umo = str(unified_msg_origin or "").strip()
+        if not eff_umo and group_umo_map:
+            eff_umo = str(group_umo_map.get(str(qq_group_id), "") or "").strip()
+
+        owner_client, _, owner_extra_params, last_role = await _find_owner_onebot_client(
+            context=context,
+            qq_group_id=qq_group_id,
+            unified_msg_origin=eff_umo,
+            event=event,
+        )
+        if owner_client is None:
+            logger.warning(
+                f"群 {qq_group_id} 无法恢复原始专属头衔（机器人当前状态: {last_role or '非群主/离线'}）"
+            )
+            continue
+
+        total_in_group = len(modified_entries)
+        group_restored = 0
+        for idx, (uid_str, orig_title, _) in enumerate(modified_entries):
+            if not _is_valid_qq_id(uid_str):
+                continue
+            # 原有专属头衔为空字符串时传 ""（OneBot 标准：删除插件之前赋予的专属头衔，恢复无头衔状态）
+            restore_title = normalize_qq_special_title(orig_title) if orig_title else ""
+            try:
+                await _call_onebot_action(
+                    owner_client,
+                    "set_group_special_title",
+                    group_id=qq_group_id,
+                    user_id=int(uid_str),
+                    special_title=restore_title,
+                    duration=-1,
+                    **owner_extra_params,
+                )
+                backup_store.mark_restored(qq_group_id, uid_str)
+                group_restored += 1
+                restored_total += 1
+            except Exception as e:
+                logger.warning(
+                    f"恢复群 {qq_group_id} 成员 {uid_str} 原头衔「{restore_title}」失败: {e}"
+                )
+
+            if delay_seconds > 0 and idx + 1 < total_in_group:
+                await asyncio.sleep(delay_seconds)
+
+        if group_restored > 0:
+            logger.info(
+                f"✅ QQ 群 {qq_group_id} 已恢复 {group_restored}/{total_in_group} 名成员的原始专属头衔"
+            )
+
+    if restored_total > 0:
+        await backup_store.save()
+
+    return restored_total
