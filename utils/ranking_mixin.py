@@ -99,8 +99,10 @@ class RankingMixin:
 
                         grp_name = group_info.group_name if not is_placeholder_group_name(group_info.group_name, group_id) else get_fallback_group_name(group_id)
 
-                        # 按配置的刷新周期（daily/weekly/monthly/increment）与风格签名筛选需要生成头衔的用户
-                        ranked_users_for_llm = filtered_data[:config.rand]
+                        # 按配置的「仅前 N 名刷新头衔」（0=跟随榜单人数 rand）、刷新周期与风格签名筛选用户
+                        title_top_n = max(0, int(getattr(config, 'llm_title_top_n', 0) or 0))
+                        effective_title_limit = title_top_n if title_top_n > 0 else config.rand
+                        ranked_users_for_llm = filtered_data[:effective_title_limit]
                         users_need_llm = []
                         users_with_title = []
                         min_daily = getattr(config, 'llm_min_daily_messages', 0)
@@ -199,21 +201,25 @@ class RankingMixin:
                                 await self.data_manager.save_group_data(group_id, group_data_for_save)
                                 self.logger.info("头衔数据已持久化保存到文件")
 
-                            # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（下发前自动备份原头衔，并跳过头衔黑名单成员）
+                            # 开启开关时，后台低频错峰将本次新获取的头衔同步下发为 QQ 群专属头衔（避免长防风控间隔阻塞排行榜图片发送）
                             if getattr(config, "llm_sync_qq_title", False):
                                 blocked_for_title = (
                                     config.get_title_blocked_user_ids_for_group(group_id)
                                     if hasattr(config, "get_title_blocked_user_ids_for_group")
                                     else getattr(config, "blocked_users", None)
                                 )
-                                await sync_qq_group_special_titles(
-                                    context=self.context,
-                                    group_id=group_id,
-                                    titles=titles,
-                                    unified_msg_origin=group_info.unified_msg_origin,
-                                    event=event,
-                                    blocked_users=blocked_for_title,
-                                    backup_store=getattr(self.data_manager, "qq_title_backup_store", None),
+                                sync_interval = float(getattr(config, "llm_sync_qq_title_interval", 3) or 0)
+                                asyncio.create_task(
+                                    sync_qq_group_special_titles(
+                                        context=self.context,
+                                        group_id=group_id,
+                                        titles=dict(titles),
+                                        unified_msg_origin=group_info.unified_msg_origin,
+                                        event=event,
+                                        blocked_users=blocked_for_title,
+                                        delay_seconds=sync_interval,
+                                        backup_store=getattr(self.data_manager, "qq_title_backup_store", None),
+                                    )
                                 )
                         else:
                             self.logger.info(f"所有用户已有持久化头衔，无需LLM分析，使用已有头衔")

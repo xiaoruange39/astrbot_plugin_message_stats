@@ -23,21 +23,20 @@ TINY_BLUE_PNG_B64 = (
 
 def _load_modules():
     pkg_name = "theme_sticker_utils"
-    package = ModuleType(pkg_name)
-    package.__path__ = [str(ROOT / "utils")]
-    api = ModuleType("astrbot.api")
-    api.logger = logging.getLogger("theme_sticker_test")
-    with patch.dict(
-        sys.modules,
-        {
-            pkg_name: package,
-            "astrbot": ModuleType("astrbot"),
-            "astrbot.api": api,
-        },
-    ):
-        from theme_sticker_utils import image_generator, sticker_stats_store
+    if pkg_name not in sys.modules:
+        package = ModuleType(pkg_name)
+        package.__path__ = [str(ROOT / "utils")]
+        sys.modules[pkg_name] = package
+    if "astrbot.api" not in sys.modules:
+        astrbot_mod = sys.modules.setdefault("astrbot", ModuleType("astrbot"))
+        api = ModuleType("astrbot.api")
+        api.logger = logging.getLogger("theme_sticker_test")
+        astrbot_mod.api = api
+        sys.modules["astrbot.api"] = api
 
-        return image_generator, sticker_stats_store
+    from theme_sticker_utils import image_generator, sticker_stats_store
+
+    return image_generator, sticker_stats_store
 
 
 images, stickers_mod = _load_modules()
@@ -204,6 +203,8 @@ class StickerStatsAndThemesTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn(f'class="{expected_cls}"', rank_html)
                         self.assertIn(f'class="{expected_cls}"', card_html)
                         self.assertIn('class="sticker-scrap"', rank_html)
+                        self.assertIn('id="sticker-matte-day"', rank_html)
+                        self.assertIn('id="sticker-matte-night"', rank_html)
                         self.assertRegex(rank_html, r'class="cut-(?:trapezoid|missing|perfect)')
                         self.assertNotIn('class="sticker-paper', rank_html)
                         self.assertNotIn("scrap-tear-1", rank_html)
@@ -214,7 +215,7 @@ class StickerStatsAndThemesTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("由 AstrBot 群发言统计插件生成", rank_html)
                         self.assertNotIn("页内贴有热门表情包", rank_html)
                         self.assertNotIn("memo-card", rank_html)
-                        self.assertNotIn('class="washi-tape"', rank_html)
+                        self.assertIn('class="washi-tape"', rank_html)
                         self.assertNotIn('class="sticker-wear"', rank_html)
                         self.assertNotIn("dotted var(--leader)", rank_html)
                         self.assertNotIn("dotted var(--leader)", card_html)

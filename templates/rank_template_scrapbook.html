@@ -211,10 +211,11 @@
             {{ render_wire_o_spine() }}
 
             <div class="notebook">
-                <!-- 贴在纸面上的普通纸质表情包贴纸（直接对原图做手工感梯形/缺角/少量规整裁剪，无任何外围边框或材质装饰） -->
+                <!-- 贴在纸面上的雾面和纸表情包贴纸（搭配手撕哑光和纸胶带，无塑料/玻璃反光） -->
                 <div class="sticker-layer" aria-hidden="true">
                     {% for st in bg_stickers %}
                     <div class="sticker-scrap" style="{{ st.pos_style }} --st-size:{{ st.size }}px; transform: rotate({{ st.rotate }}deg);">
+                        <span class="washi-tape"></span>
                         <img class="cut-{{ st.cut_shape | default('trapezoid-a') }}" src="{{ st.data_uri }}" alt="">
                     </div>
                     {% endfor %}

@@ -9,66 +9,72 @@
         :root {
             --geek-font: 'GeekChakraPetch', 'GeekGlowSansSC', 'JetBrains Mono', 'Cascadia Mono',
                          'Consolas', 'Noto Sans Mono CJK SC', monospace;
-            --bg-outer: #06080d;
-            --term-bg: #0b0f17;
-            --term-bar: #111723;
-            --term-sub: #0e141f;
-            --row-alt: rgba(148, 163, 184, 0.032);
-            --row-me: rgba(34, 211, 238, 0.09);
-            --border: #232e42;
-            --border-dim: #192233;
-            --ink: #e2e8f0;
-            --ink-bright: #f8fafc;
-            --ink-sec: #94a3b8;
-            --muted: #64748b;
-            --prompt-user: #10b981;
-            --prompt-path: #38bdf8;
-            --prompt-cmd: #f8fafc;
-            --prompt-flag: #a78bfa;
-            --prompt-str: #fbbf24;
-            --accent: #22d3ee;
-            --accent-soft: rgba(34, 211, 238, 0.14);
-            --gold: #f59e0b;
-            --gold-soft: rgba(245, 158, 11, 0.14);
-            --silver: #cbd5e1;
-            --silver-soft: rgba(203, 213, 225, 0.12);
-            --bronze: #fb923c;
-            --bronze-soft: rgba(251, 146, 60, 0.13);
-            --up: #10b981;
-            --down: #f43f5e;
-            --cell-off: #1b2436;
-            --shadow: rgba(0, 0, 0, 0.68);
+            /* 护眼低眩光终端深色系（柔和炭灰蓝底 + 柔白文字 + 降饱和 ANSI 强调色） */
+            --bg-outer: #11141b;
+            --term-bg: #181c24;
+            --term-bar: #1f2430;
+            --term-sub: #1c202a;
+            --row-alt: rgba(160, 174, 198, 0.028);
+            --row-me: rgba(109, 169, 181, 0.085);
+            --border: #2c3445;
+            --border-dim: #232a38;
+            --ink: #aeb8c9;
+            --ink-bright: #c5cedd;
+            --ink-sec: #8691a6;
+            --muted: #687388;
+            --badge-ink: #141820;
+            --prompt-user: #74b092;
+            --prompt-path: #769ec4;
+            --prompt-cmd: #c0cad9;
+            --prompt-flag: #9e8ec2;
+            --prompt-str: #c7a26b;
+            --accent: #6da9b5;
+            --accent-soft: rgba(109, 169, 181, 0.13);
+            --gold: #c8a265;
+            --gold-soft: rgba(200, 162, 101, 0.12);
+            --silver: #a2acc0;
+            --silver-soft: rgba(162, 172, 192, 0.10);
+            --bronze: #be8966;
+            --bronze-soft: rgba(190, 137, 102, 0.11);
+            --up: #74b092;
+            --down: #c47a83;
+            --cell-off: #252c3b;
+            --shadow: rgba(0, 0, 0, 0.56);
+            --tag-filter: saturate(0.58) brightness(1.14);
         }
         html.light {
-            --bg-outer: #dfe5ee;
-            --term-bg: #fafbfc;
-            --term-bar: #eef2f7;
-            --term-sub: #f3f6fa;
-            --row-alt: rgba(15, 23, 42, 0.026);
-            --row-me: rgba(2, 132, 199, 0.085);
-            --border: #cbd5e1;
-            --border-dim: #e2e8f0;
-            --ink: #1e293b;
-            --ink-bright: #0f172a;
-            --ink-sec: #475569;
-            --muted: #64748b;
-            --prompt-user: #059669;
-            --prompt-path: #0284c7;
-            --prompt-cmd: #0f172a;
-            --prompt-flag: #7c3aed;
-            --prompt-str: #d97706;
-            --accent: #0284c7;
-            --accent-soft: rgba(2, 132, 199, 0.12);
-            --gold: #d97706;
-            --gold-soft: rgba(217, 119, 6, 0.12);
-            --silver: #475569;
-            --silver-soft: rgba(71, 85, 105, 0.10);
-            --bronze: #ea580c;
-            --bronze-soft: rgba(234, 88, 12, 0.10);
-            --up: #059669;
-            --down: #e11d48;
-            --cell-off: #e2e8f0;
-            --shadow: rgba(15, 23, 42, 0.14);
+            /* 护眼柔和米灰浅色终端（无刺眼纯白，仿 Solarized / Catppuccin Latte 低眩光纸感） */
+            --bg-outer: #e3e0d8;
+            --term-bg: #f1efe9;
+            --term-bar: #e7e4dc;
+            --term-sub: #ebe8e1;
+            --row-alt: rgba(45, 52, 66, 0.024);
+            --row-me: rgba(58, 118, 133, 0.08);
+            --border: #ccc8bd;
+            --border-dim: #dddad1;
+            --ink: #434a57;
+            --ink-bright: #303642;
+            --ink-sec: #616978;
+            --muted: #7c8391;
+            --badge-ink: #f5f3ee;
+            --prompt-user: #3d7a5f;
+            --prompt-path: #3b6b94;
+            --prompt-cmd: #343b47;
+            --prompt-flag: #6b5a91;
+            --prompt-str: #9a7030;
+            --accent: #3a7685;
+            --accent-soft: rgba(58, 118, 133, 0.11);
+            --gold: #9a7030;
+            --gold-soft: rgba(154, 112, 48, 0.11);
+            --silver: #5e6675;
+            --silver-soft: rgba(94, 102, 117, 0.09);
+            --bronze: #a4643f;
+            --bronze-soft: rgba(164, 100, 63, 0.10);
+            --up: #3d7a5f;
+            --down: #a64f5b;
+            --cell-off: #dedad0;
+            --shadow: rgba(30, 35, 45, 0.13);
+            --tag-filter: saturate(0.74) brightness(0.86);
         }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body, body * {
@@ -134,9 +140,9 @@
             border-radius: 1.5px;
             display: inline-block;
         }
-        .wm-close { background: #f43f5e; opacity: 0.85; }
-        .wm-min { background: #f59e0b; opacity: 0.85; }
-        .wm-max { background: #10b981; opacity: 0.85; }
+        .wm-close { background: #b86b74; opacity: 0.78; }
+        .wm-min { background: #c29b5e; opacity: 0.78; }
+        .wm-max { background: #6ea388; opacity: 0.78; }
         .tty-title {
             color: var(--ink-sec);
             letter-spacing: 0.05em;
@@ -147,20 +153,21 @@
             gap: 8px;
         }
 
-        /* CLI 方括号 ANSI 头衔标签: [首席摸鱼官] */
+        /* CLI 方括号 ANSI 头衔标签: [首席摸鱼官]（自动柔化饱和度防刺眼） */
         .cli-tag {
             display: inline-flex;
             align-items: center;
             padding: 0 5px;
             font-size: 12px;
-            font-weight: 600;
+            font-weight: 500;
             line-height: 1.35;
             color: var(--accent);
             background: var(--accent-soft);
-            border: 1px solid rgba(34, 211, 238, 0.32);
+            border: 1px solid rgba(109, 169, 181, 0.28);
             border-radius: 2px;
             flex-shrink: 0;
             max-width: 170px;
+            filter: var(--tag-filter);
         }
         .cli-tag::before { content: '['; opacity: 0.72; margin-right: 1px; }
         .cli-tag::after { content: ']'; opacity: 0.72; margin-left: 1px; }
@@ -190,11 +197,10 @@
             height: 100%;
             padding: 0 10px;
             background: var(--accent);
-            color: #06080d;
+            color: var(--badge-ink);
             font-weight: 700;
             letter-spacing: 0.08em;
         }
-        html.light .tmux-mode { color: #ffffff; }
         .tmux-seg {
             display: inline-flex;
             align-items: center;
@@ -218,7 +224,7 @@
             background: var(--accent);
             vertical-align: -2px;
             margin-left: 5px;
-            opacity: 0.88;
+            opacity: 0.68;
         }
         {% block styles %}{% endblock %}
     </style>

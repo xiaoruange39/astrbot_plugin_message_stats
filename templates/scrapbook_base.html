@@ -14,9 +14,12 @@
             --cover-border: #3f2d20;
             --paper: #fcf8ee;
             --paper-halo: rgba(252, 248, 238, 0.90);
-            --paper-edge-a: #f4ecda;
-            --paper-edge-b: #d7cab2;
-            --paper-edge-c: #ebe0c9;
+            --paper-edge-a: #f4ecdc;
+            --paper-edge-b: #e2d6c0;
+            --paper-edge-c: #ede2ce;
+            --paper-edge-border: rgba(110, 86, 60, 0.24);
+            --stack-depth: 13px;
+            --cover-lip: 5px;
             --gutter-shade: rgba(78, 58, 36, 0.13);
             --ruled-line: #c4d5e3;
             --header-rule: #cf7969;
@@ -30,8 +33,17 @@
             --coral: #d84b35;
             --honey: #c87d12;
             --mint: #1d8f7e;
-            --sticker-filter: contrast(0.84) brightness(1.07) saturate(0.92);
-            --sticker-shadow: rgba(45, 32, 18, 0.16);
+            --sticker-filter: url(#sticker-matte-day);
+            --sticker-edge-light: rgba(255, 253, 246, 0.85);
+            --sticker-edge-paper: rgba(250, 244, 232, 0.60);
+            --sticker-contact-shadow: rgba(45, 31, 16, 0.24);
+            --sticker-lift-shadow: rgba(45, 31, 16, 0.13);
+            --sticker-opacity: 0.92;
+            --tape-a: rgba(242, 224, 168, 0.72);
+            --tape-b: rgba(196, 225, 210, 0.70);
+            --tape-c: rgba(242, 202, 194, 0.70);
+            --tape-d: rgba(198, 218, 238, 0.70);
+            --tape-shadow: rgba(65, 48, 28, 0.14);
             --book-shadow: rgba(36, 24, 12, 0.34);
             --highlight: rgba(255, 226, 92, 0.68);
             --highlight-me: rgba(255, 190, 120, 0.52);
@@ -43,9 +55,10 @@
             --cover-border: #2a231e;
             --paper: #231e1b;
             --paper-halo: rgba(35, 30, 27, 0.92);
-            --paper-edge-a: #332b26;
-            --paper-edge-b: #1b1714;
-            --paper-edge-c: #2a231f;
+            --paper-edge-a: #312a25;
+            --paper-edge-b: #211c19;
+            --paper-edge-c: #2a2420;
+            --paper-edge-border: rgba(0, 0, 0, 0.42);
             --gutter-shade: rgba(0, 0, 0, 0.38);
             --ruled-line: rgba(142, 166, 190, 0.19);
             --header-rule: rgba(224, 118, 102, 0.60);
@@ -59,8 +72,17 @@
             --coral: #ff7e6b;
             --honey: #f5be49;
             --mint: #4ad1bd;
-            --sticker-filter: contrast(0.82) brightness(0.72) saturate(0.88);
-            --sticker-shadow: rgba(0, 0, 0, 0.36);
+            --sticker-filter: url(#sticker-matte-night);
+            --sticker-edge-light: rgba(255, 240, 220, 0.14);
+            --sticker-edge-paper: rgba(95, 82, 70, 0.24);
+            --sticker-contact-shadow: rgba(0, 0, 0, 0.42);
+            --sticker-lift-shadow: rgba(0, 0, 0, 0.24);
+            --sticker-opacity: 0.88;
+            --tape-a: rgba(214, 188, 128, 0.44);
+            --tape-b: rgba(132, 178, 160, 0.42);
+            --tape-c: rgba(206, 146, 138, 0.42);
+            --tape-d: rgba(142, 168, 198, 0.42);
+            --tape-shadow: rgba(0, 0, 0, 0.28);
             --book-shadow: rgba(0, 0, 0, 0.68);
             --highlight: rgba(235, 172, 42, 0.45);
             --highlight-me: rgba(240, 115, 85, 0.38);
@@ -92,12 +114,12 @@
             text-shadow: none;
         }
 
-        /* 厚重硬壳线圈笔记本整体物理结构（硬质封底 + 16px 厚叠纸书口纹路 + 顶页 + 写实立体双金属线圈） */
+        /* 厚重硬壳线圈笔记本整体物理结构（硬质封底 + 45°斜接无缝厚书页切口 + 顶页 + 写实立体双金属线圈） */
         .book-shell {
             position: relative;
             margin-left: 14px;
-            padding-right: 19px;
-            padding-bottom: 21px;
+            padding-right: calc(var(--stack-depth) + var(--cover-lip));
+            padding-bottom: calc(var(--stack-depth) + var(--cover-lip));
         }
         /* 最底层硬壳牛皮/皮革封底 */
         .book-cover-back {
@@ -110,57 +132,63 @@
                 linear-gradient(135deg, rgba(255, 255, 255, 0.06), rgba(0, 0, 0, 0.18)),
                 var(--cover-board);
             border: 1.5px solid var(--cover-border);
-            border-radius: 6px 14px 15px 8px;
+            border-radius: 5px 10px 9px 6px;
             box-shadow:
                 0 22px 46px var(--book-shadow),
                 0 6px 14px rgba(0, 0, 0, 0.20);
             z-index: 0;
         }
-        /* 右侧厚书页切口（精细百页纸层叠条纹 + 立体弧度阴影） */
-        .page-stack-right {
-            position: absolute;
-            top: 5px;
-            right: 5px;
-            bottom: 18px;
-            width: 15px;
-            z-index: 1;
-            border-radius: 0 8px 4px 0;
-            background-image:
-                linear-gradient(90deg, rgba(0, 0, 0, 0.16) 0%, transparent 24%, rgba(0, 0, 0, 0.08) 100%),
-                repeating-linear-gradient(
-                    90deg,
-                    var(--paper-edge-a) 0px,
-                    var(--paper-edge-a) 1.3px,
-                    var(--paper-edge-b) 1.3px,
-                    var(--paper-edge-c) 2.6px
-                );
-            border-right: 1px solid rgba(90, 68, 45, 0.30);
-        }
-        /* 底部厚书页切口（精细百页横纹 + 阶梯折角阴影） */
+        /* 底部厚书页切口（全通底层，条纹从顶页底边相位对齐向外铺开，与右侧书口在45°斜角自然无缝衔接） */
         .page-stack-bottom {
             position: absolute;
             left: 4px;
-            right: 6px;
-            bottom: 5px;
-            height: 16px;
+            right: var(--cover-lip);
+            bottom: var(--cover-lip);
+            height: calc(var(--stack-depth) + 4px);
             z-index: 1;
-            border-radius: 0 0 8px 5px;
+            border-radius: 0 0 5px 4px;
             background-image:
-                linear-gradient(180deg, rgba(0, 0, 0, 0.17) 0%, transparent 26%, rgba(0, 0, 0, 0.10) 100%),
+                linear-gradient(180deg, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0.05) 38%, rgba(0, 0, 0, 0.14) 100%),
                 repeating-linear-gradient(
                     180deg,
                     var(--paper-edge-a) 0px,
-                    var(--paper-edge-a) 1.3px,
-                    var(--paper-edge-b) 1.3px,
-                    var(--paper-edge-c) 2.6px
+                    var(--paper-edge-a) 1.2px,
+                    var(--paper-edge-b) 1.2px,
+                    var(--paper-edge-c) 2.4px
                 );
-            border-bottom: 1px solid rgba(90, 68, 45, 0.34);
+            border-bottom: 1px solid var(--paper-edge-border);
+        }
+        /* 右侧厚书页切口（45°斜角精确斜切与底部切口逐页对齐，右侧受光略亮于底面形成真实立体折角） */
+        .page-stack-right {
+            position: absolute;
+            top: 4px;
+            right: var(--cover-lip);
+            bottom: var(--cover-lip);
+            width: calc(var(--stack-depth) + 4px);
+            z-index: 2;
+            border-radius: 0 6px 5px 0;
+            clip-path: polygon(
+                0 0,
+                100% 0,
+                100% 100%,
+                0 calc(100% - var(--stack-depth) - 4px)
+            );
+            background-image:
+                linear-gradient(90deg, rgba(0, 0, 0, 0.11) 0%, rgba(255, 255, 255, 0.04) 26%, rgba(0, 0, 0, 0.07) 100%),
+                repeating-linear-gradient(
+                    90deg,
+                    var(--paper-edge-a) 0px,
+                    var(--paper-edge-a) 1.2px,
+                    var(--paper-edge-b) 1.2px,
+                    var(--paper-edge-c) 2.4px
+                );
+            border-right: 1px solid var(--paper-edge-border);
         }
 
         /* 顶层书写纸页 */
         .notebook {
             position: relative;
-            z-index: 2;
+            z-index: 3;
             isolation: isolate;
             background-color: var(--paper);
             background-image:
@@ -176,11 +204,11 @@
                     var(--margin-rule) 92px,
                     transparent 92px
                 );
-            border-radius: 4px 10px 9px 4px;
-            border: 1px solid rgba(130, 105, 78, 0.24);
+            border-radius: 4px 6px 4px 4px;
+            border: 1px solid rgba(130, 105, 78, 0.22);
             box-shadow:
                 1px 1px 0 var(--paper-edge-c),
-                2px 2px 4px rgba(0, 0, 0, 0.08);
+                2px 2px 4px rgba(0, 0, 0, 0.07);
             overflow: hidden;
         }
 
@@ -201,7 +229,7 @@
             overflow: visible;
         }
 
-        /* 普通纸质表情包贴纸：直接以原图轮廓与比例为准，不在外围加任何白边/边框/撕边/高光材质效果 */
+        /* 雾面普通纸质表情包贴纸：低饱和度印刷感 + 微暖纸色调 + 纸纤维细颗粒 + 裁切纸边立体微光与隐形双面胶贴合投影 */
         .sticker-layer {
             position: absolute;
             inset: 0;
@@ -213,7 +241,54 @@
             position: absolute;
             display: inline-block;
             line-height: 0;
-            filter: drop-shadow(0 1.5px 3px var(--sticker-shadow));
+            opacity: var(--sticker-opacity, 0.92);
+            filter:
+                drop-shadow(-0.5px -0.5px 0 var(--sticker-edge-light))
+                drop-shadow(0.5px 0.5px 0 var(--sticker-edge-paper))
+                drop-shadow(0.7px 1.0px 0.9px var(--sticker-contact-shadow))
+                drop-shadow(1.3px 2.1px 2.6px var(--sticker-lift-shadow));
+        }
+        /* 哑光半透明和纸胶带：手撕锯齿短边 + 柔和文具粉彩色，无塑料/玻璃反光 */
+        .washi-tape {
+            position: absolute;
+            top: -8px;
+            left: 50%;
+            width: 44%;
+            min-width: 36px;
+            max-width: 58px;
+            height: 15px;
+            transform: translateX(-50%) rotate(-3deg);
+            background-color: var(--tape-a);
+            background-image: repeating-linear-gradient(
+                90deg,
+                rgba(255, 255, 255, 0.08) 0px,
+                rgba(255, 255, 255, 0.08) 1px,
+                rgba(120, 95, 65, 0.04) 1px,
+                rgba(120, 95, 65, 0.04) 3px
+            );
+            clip-path: polygon(
+                0% 10%, 4% 0%, 96% 0%, 100% 12%,
+                96% 32%, 100% 52%, 96% 74%, 100% 92%,
+                95% 100%, 5% 100%, 0% 90%,
+                4% 70%, 0% 50%, 4% 28%
+            );
+            box-shadow: 0 1px 1.5px var(--tape-shadow);
+            z-index: 3;
+            pointer-events: none;
+        }
+        .sticker-scrap:nth-child(4n + 2) .washi-tape {
+            background-color: var(--tape-b);
+            transform: translateX(-46%) rotate(4.5deg);
+        }
+        .sticker-scrap:nth-child(4n + 3) .washi-tape {
+            background-color: var(--tape-c);
+            left: 38%;
+            transform: translateX(-50%) rotate(-7deg);
+        }
+        .sticker-scrap:nth-child(4n + 4) .washi-tape {
+            background-color: var(--tape-d);
+            left: 62%;
+            transform: translateX(-50%) rotate(6deg);
         }
         .sticker-scrap img {
             display: block;
@@ -346,6 +421,45 @@
     </div>
 {%- endmacro %}
 <body data-canvas-margin="36">
+    <!-- 雾面印刷纸质贴纸滤镜（降饱和度 + 抬升黑位护字迹 + 暖纸色融合 + 微观纸张纤维颗粒，严格裁切在贴纸像素内） -->
+    <svg class="svg-defs" aria-hidden="true">
+        <defs>
+            <filter id="sticker-matte-day" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
+                <feColorMatrix in="SourceGraphic" type="saturate" values="0.76" result="desat"/>
+                <feComponentTransfer in="desat" result="matteInk">
+                    <feFuncR type="linear" slope="0.78" intercept="0.19"/>
+                    <feFuncG type="linear" slope="0.77" intercept="0.18"/>
+                    <feFuncB type="linear" slope="0.74" intercept="0.16"/>
+                </feComponentTransfer>
+                <feTurbulence type="fractalNoise" baseFrequency="0.82" numOctaves="2" seed="7" result="rawNoise"/>
+                <feColorMatrix in="rawNoise" type="saturate" values="0" result="grayNoise"/>
+                <feComponentTransfer in="grayNoise" result="softGrain">
+                    <feFuncR type="linear" slope="0.15" intercept="0.425"/>
+                    <feFuncG type="linear" slope="0.15" intercept="0.425"/>
+                    <feFuncB type="linear" slope="0.15" intercept="0.425"/>
+                </feComponentTransfer>
+                <feBlend in="matteInk" in2="softGrain" mode="overlay" result="textured"/>
+                <feComposite in="textured" in2="SourceAlpha" operator="in"/>
+            </filter>
+            <filter id="sticker-matte-night" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
+                <feColorMatrix in="SourceGraphic" type="saturate" values="0.68" result="desat"/>
+                <feComponentTransfer in="desat" result="matteInk">
+                    <feFuncR type="linear" slope="0.56" intercept="0.10"/>
+                    <feFuncG type="linear" slope="0.54" intercept="0.09"/>
+                    <feFuncB type="linear" slope="0.50" intercept="0.08"/>
+                </feComponentTransfer>
+                <feTurbulence type="fractalNoise" baseFrequency="0.82" numOctaves="2" seed="7" result="rawNoise"/>
+                <feColorMatrix in="rawNoise" type="saturate" values="0" result="grayNoise"/>
+                <feComponentTransfer in="grayNoise" result="softGrain">
+                    <feFuncR type="linear" slope="0.15" intercept="0.425"/>
+                    <feFuncG type="linear" slope="0.15" intercept="0.425"/>
+                    <feFuncB type="linear" slope="0.15" intercept="0.425"/>
+                </feComponentTransfer>
+                <feBlend in="matteInk" in2="softGrain" mode="overlay" result="textured"/>
+                <feComposite in="textured" in2="SourceAlpha" operator="in"/>
+            </filter>
+        </defs>
+    </svg>
     {% block body %}{% endblock %}
 </body>
 </html>

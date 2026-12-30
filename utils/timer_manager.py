@@ -752,7 +752,39 @@ class TimerManager:
 
         # 如果启用了 LLM 头衔分析，先调用 LLM 生成头衔
         token_usage_info = None
+        # 先根据排行榜类型筛选并排序数据，以便严格按排名「前 N 名」决定参与头衔刷新的成员（且无数据时直接退出不消耗 LLM Token）
+        rank_type = self._parse_rank_type(rank_type_value or effective_config.timer_rank_type)
+        effective_rank_type = rank_type
+        rank_title = self._generate_title(rank_type)
+        filtered_data = await self._filter_data_by_rank_type(group_data, rank_type)
+        if not filtered_data:
+            if rank_type == RankType.DAILY:
+                # 今日无数据（如凌晨推送），回退到昨日数据
+                yesterday = datetime.now().date() - timedelta(days=1)
+                for user in group_data:
+                    count = user.get_message_count_in_period(yesterday, yesterday)
+                    if count > 0:
+                        filtered_data.append((user, count))
+                if filtered_data:
+                    effective_rank_type = RankType.YESTERDAY
+                    rank_title = self._generate_title(RankType.YESTERDAY)
+                    self.logger.info(f"群组 {group_id} 今日无数据，回退到昨日({yesterday})数据")
+                else:
+                    self.logger.warning(f"群组 {group_id} 今日和昨日均无数据")
+                    return False
+            else:
+                self.logger.warning(f"群组 {group_id} {rank_title}无数据")
+                return False
+        else:
+            self.logger.info(f"群组 {group_id} 定时推送使用{rank_title}")
+
+        # 排序数据并应用跨周期趋势标签
+        filtered_data.sort(key=lambda x: x[1], reverse=True)
+        self._apply_rank_trend_labels(group_data, filtered_data, effective_rank_type, effective_config)
+
+        # 如果启用了LLM分析，仅对排行榜前 N 名（0=跟随显示人数 rand）进行头衔生成/刷新
         titles_map = None
+        pending_qq_sync_titles = None
         if effective_config.llm_enabled:
             try:
                 # 使用 AstrBot 内部 Provider 系统调用 LLM（优先匹配该群独立头衔风格配置）
@@ -765,8 +797,8 @@ class TimerManager:
                     title_style = getattr(effective_config, 'llm_title_style', 'default')
                     system_prompt = getattr(effective_config, 'llm_system_prompt', '')
                 max_retries = getattr(effective_config, 'llm_max_retries', 2)
-                min_daily = getattr(effective_config, 'llm_min_daily_messages', 0)
-                
+                min_daily_msgs = getattr(effective_config, 'llm_min_daily_messages', 0)
+
                 llm_analyzer = LLMAnalyzer(
                     context=self.context,
                     provider_id=provider_id,
@@ -774,15 +806,18 @@ class TimerManager:
                     max_retries=max_retries,
                     title_style=title_style,
                 )
-                
-                # 按该群配置的刷新周期（daily/weekly/monthly/increment）与风格签名筛选需要生成头衔的用户
+
+                # 按「仅前 N 名刷新头衔」（0=跟随该群显示人数 rand）、刷新周期与风格签名筛选目标成员
+                title_top_n = max(0, int(getattr(effective_config, 'llm_title_top_n', 0) or 0))
+                effective_title_limit = title_top_n if title_top_n > 0 else effective_config.rand
+                ranked_candidates = [u for u, _ in filtered_data[:effective_title_limit]]
+
                 users_need_llm = []
                 users_with_title = []
-                min_daily_msgs = getattr(effective_config, 'llm_min_daily_messages', 0)
                 refresh_period = getattr(effective_config, 'llm_refresh_period', 'daily')
                 current_style_sig = llm_analyzer.style_signature
                 today_date = date.today()
-                for u in group_data:
+                for u in ranked_candidates:
                     if u.message_count <= 0:
                         continue
                     if hasattr(effective_config, "is_user_title_blocked") and effective_config.is_user_title_blocked(
@@ -802,11 +837,13 @@ class TimerManager:
 
                 if users_with_title:
                     self.logger.info(f"跳过 {len(users_with_title)} 个本周期内已生成或未达条件的用户，保留现有头衔")
-                
+
                 titles = None
                 token_usage = None
                 if users_need_llm:
-                    self.logger.info(f"为 {len(users_need_llm)} 个用户调用LLM生成/刷新头衔（周期={refresh_period}）")
+                    self.logger.info(
+                        f"为 {len(users_need_llm)} 个用户调用LLM生成/刷新头衔（周期={refresh_period}，名额上限=前{effective_title_limit}名）"
+                    )
                     grp_name = await self._get_group_name(group_id)
                     cached_messages = None
                     if getattr(effective_config, "llm_cache_message_content", False) and hasattr(
@@ -822,10 +859,10 @@ class TimerManager:
                         grp_name,
                         user_messages=cached_messages,
                     )
-                
+
                 if token_usage and token_usage.get("total_tokens", 0) > 0:
                     token_usage_info = token_usage
-                
+
                 # 构建titles_map：已有头衔 + 新生成的头衔（过滤头衔生成黑名单成员）
                 titles_map = {}
                 for user in group_data:
@@ -838,7 +875,7 @@ class TimerManager:
                             "title": user.llm_title,
                             "color": user.llm_title_color or "#7C3AED"
                         }
-                
+
                 if titles:
                     self.logger.info(f"✅ LLM头衔生成成功: 为 {len(titles)} 个新用户生成了头衔")
                     today_iso = str(today_date)
@@ -876,57 +913,13 @@ class TimerManager:
                     await self.data_manager.save_group_data(group_id, group_data)
                     self.logger.info("定时推送头衔数据已持久化保存到文件")
 
-                    # 开启开关时，将本次新获取的头衔同步下发为 QQ 群专属头衔（下发前自动缓存备份原头衔，且跳过头衔黑名单成员）
                     if getattr(effective_config, "llm_sync_qq_title", False):
-                        blocked_for_title = (
-                            effective_config.get_title_blocked_user_ids_for_group(group_id)
-                            if hasattr(effective_config, "get_title_blocked_user_ids_for_group")
-                            else getattr(effective_config, "blocked_users", None)
-                        )
-                        await sync_qq_group_special_titles(
-                            context=self.context,
-                            group_id=group_id,
-                            titles=titles,
-                            unified_msg_origin=group_umo,
-                            blocked_users=blocked_for_title,
-                            backup_store=getattr(self.data_manager, "qq_title_backup_store", None),
-                        )
+                        pending_qq_sync_titles = dict(titles)
                 else:
                     self.logger.info(f"所有用户已有持久化头衔，无需LLM分析，使用已有头衔")
             except Exception as e:
                 self.logger.error(f"❌ LLM 头衔生成异常: {e}", exc_info=True)
                 self.logger.info("将使用不带头衔的排行榜继续推送")
-
-        
-        # 根据排行榜类型筛选数据
-        rank_type = self._parse_rank_type(rank_type_value or effective_config.timer_rank_type)
-        effective_rank_type = rank_type
-        rank_title = self._generate_title(rank_type)
-        filtered_data = await self._filter_data_by_rank_type(group_data, rank_type)
-        if not filtered_data:
-            if rank_type == RankType.DAILY:
-                # 今日无数据（如凌晨推送），回退到昨日数据
-                yesterday = datetime.now().date() - timedelta(days=1)
-                for user in group_data:
-                    count = user.get_message_count_in_period(yesterday, yesterday)
-                    if count > 0:
-                        filtered_data.append((user, count))
-                if filtered_data:
-                    effective_rank_type = RankType.YESTERDAY
-                    rank_title = self._generate_title(RankType.YESTERDAY)
-                    self.logger.info(f"群组 {group_id} 今日无数据，回退到昨日({yesterday})数据")
-                else:
-                    self.logger.warning(f"群组 {group_id} 今日和昨日均无数据")
-                    return False
-            else:
-                self.logger.warning(f"群组 {group_id} {rank_title}无数据")
-                return False
-        else:
-            self.logger.info(f"群组 {group_id} 定时推送使用{rank_title}")
-
-        # 排序数据
-        filtered_data.sort(key=lambda x: x[1], reverse=True)
-        self._apply_rank_trend_labels(group_data, filtered_data, effective_rank_type, effective_config)
 
         # 限制数量（使用该群解耦后的显示人数）
         limited_data = filtered_data[:effective_config.rand]
@@ -955,7 +948,7 @@ class TimerManager:
             self.logger.warning(f"群组 {group_id} 图片生成失败")
             return False
         
-        # 定时推送只发送图片，不发送文字消息
+        # 先按时推送排行榜图片，再以防风控安全间隔同步下发 QQ 群专属头衔
         try:
             success = await self.push_service.push_to_group(group_id, "", image_path)
         finally:
@@ -966,6 +959,23 @@ class TimerManager:
                         os.unlink(image_path)
                 except Exception as e:
                     self.logger.warning(f"清理临时图片文件失败: {image_path}, 错误: {e}")
+
+        if pending_qq_sync_titles:
+            blocked_for_title = (
+                effective_config.get_title_blocked_user_ids_for_group(group_id)
+                if hasattr(effective_config, "get_title_blocked_user_ids_for_group")
+                else getattr(effective_config, "blocked_users", None)
+            )
+            sync_interval = float(getattr(effective_config, "llm_sync_qq_title_interval", 3) or 0)
+            await sync_qq_group_special_titles(
+                context=self.context,
+                group_id=group_id,
+                titles=pending_qq_sync_titles,
+                unified_msg_origin=group_umo,
+                blocked_users=blocked_for_title,
+                delay_seconds=sync_interval,
+                backup_store=getattr(self.data_manager, "qq_title_backup_store", None),
+            )
         
         return success
     

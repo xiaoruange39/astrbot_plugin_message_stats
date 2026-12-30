@@ -73,6 +73,7 @@ class TimerTaskConfig:
     title_style: str = "follow_global"
     custom_prompt: str = ""
     llm_refresh_period: str = "follow_global"
+    llm_title_top_n: int = 0
 
     @staticmethod
     def dedupe_groups(groups: Any) -> List[str]:
@@ -164,6 +165,7 @@ class TimerTaskConfig:
             or self.count_emoji_reactions != self.FOLLOW_GLOBAL
             or self.title_style != self.FOLLOW_GLOBAL
             or self.llm_refresh_period != self.FOLLOW_GLOBAL
+            or self.llm_title_top_n > 0
             or self.custom_prompt.strip()
         )
 
@@ -205,6 +207,9 @@ class TimerTaskConfig:
         task.custom_prompt = str(data.get("custom_prompt", "") or "")
         task.llm_refresh_period = cls.normalize_optional_choice(
             data.get("llm_refresh_period", cls.FOLLOW_GLOBAL)
+        )
+        task.llm_title_top_n = cls.normalize_optional_int(
+            data.get("llm_title_top_n", 0), 1, 100
         )
         return task
 
@@ -252,6 +257,7 @@ class TimerTaskConfig:
             "title_style": self.title_style,
             "custom_prompt": self.custom_prompt,
             "llm_refresh_period": self.llm_refresh_period,
+            "llm_title_top_n": self.llm_title_top_n,
         }
 
 
@@ -779,10 +785,14 @@ class PluginConfig:
         self.llm_max_retries = 2
         self.llm_min_daily_messages = 0
         self.llm_refresh_period = "daily"
+        # 仅前 N 名生成/刷新头衔（0 = 不额外限制，跟随排行榜显示人数 rand）
+        self.llm_title_top_n = 0
         self.llm_cache_message_content = False
         self.llm_max_cached_messages = 30
         self.llm_enable_on_manual = False
         self.llm_sync_qq_title = False
+        # 下发/恢复 QQ 群专属头衔间隔秒数（防风控，默认 3 秒，实际附带随机抖动）
+        self.llm_sync_qq_title_interval = 3
         # 头衔生成黑名单（支持纯用户ID全局屏蔽，或 群号:用户ID 单群屏蔽；不影响正常发言统计与排行）
         self.llm_title_blocked_users: List[str] = []
         # Telegram Bot Token（用于获取TG用户头像）
@@ -892,10 +902,12 @@ class PluginConfig:
             "llm_max_retries": self.llm_max_retries,
             "llm_min_daily_messages": self.llm_min_daily_messages,
             "llm_refresh_period": self.llm_refresh_period,
+            "llm_title_top_n": self.llm_title_top_n,
             "llm_cache_message_content": self.llm_cache_message_content,
             "llm_max_cached_messages": self.llm_max_cached_messages,
             "llm_enable_on_manual": self.llm_enable_on_manual,
             "llm_sync_qq_title": self.llm_sync_qq_title,
+            "llm_sync_qq_title_interval": self.llm_sync_qq_title_interval,
             "llm_title_blocked_users": list(self.llm_title_blocked_users),
             "llm_prompt_version": self.llm_prompt_version,
             "tg_bot_token": self.tg_bot_token,
@@ -1022,6 +1034,11 @@ class PluginConfig:
         config.llm_max_retries = data.get("llm_max_retries", 2)
         config.llm_min_daily_messages = data.get("llm_min_daily_messages", 0)
         config.llm_refresh_period = str(data.get("llm_refresh_period", "daily") or "daily").strip() or "daily"
+        try:
+            raw_top_n = int(data.get("llm_title_top_n", 0) or 0)
+            config.llm_title_top_n = max(0, min(100, raw_top_n))
+        except (TypeError, ValueError):
+            config.llm_title_top_n = 0
         config.llm_cache_message_content = bool(data.get("llm_cache_message_content", False))
         try:
             config.llm_max_cached_messages = max(5, min(100, int(data.get("llm_max_cached_messages", 30))))
@@ -1029,6 +1046,18 @@ class PluginConfig:
             config.llm_max_cached_messages = 30
         config.llm_enable_on_manual = data.get("llm_enable_on_manual", False)
         config.llm_sync_qq_title = bool(data.get("llm_sync_qq_title", False))
+        try:
+            raw_interval = data.get("llm_sync_qq_title_interval", 3)
+            if raw_interval is None or raw_interval == "":
+                config.llm_sync_qq_title_interval = 3
+            else:
+                interval_val = float(raw_interval)
+                interval_val = max(0.0, min(30.0, interval_val))
+                config.llm_sync_qq_title_interval = (
+                    int(interval_val) if interval_val.is_integer() else round(interval_val, 2)
+                )
+        except (TypeError, ValueError):
+            config.llm_sync_qq_title_interval = 3
         raw_title_blocked = data.get("llm_title_blocked_users", [])
         if isinstance(raw_title_blocked, (str, int)):
             raw_title_blocked = [str(raw_title_blocked)]
@@ -1100,6 +1129,9 @@ class PluginConfig:
             target_cfg.llm_refresh_period = period_map.get(
                 raw_period.lower(), period_map.get(raw_period, raw_period)
             )
+
+        if isinstance(task.llm_title_top_n, int) and task.llm_title_top_n > 0:
+            target_cfg.llm_title_top_n = max(1, min(100, int(task.llm_title_top_n)))
 
     def _iter_ordered_matching_tasks(
         self,
@@ -1175,6 +1207,7 @@ class PluginConfig:
             "count_emoji_reactions": "跟随全局默认",
             "title_style": "跟随全局默认",
             "llm_refresh_period": "跟随全局默认",
+            "llm_title_top_n": "跟随全局默认",
         }
         for legacy_rule in self.llm_group_title_styles:
             if legacy_rule.matches_group(group_id, unified_msg_origin):
@@ -1196,6 +1229,8 @@ class PluginConfig:
                 sources["title_style"] = label
             if task.llm_refresh_period and task.llm_refresh_period != follow:
                 sources["llm_refresh_period"] = label
+            if isinstance(task.llm_title_top_n, int) and task.llm_title_top_n > 0:
+                sources["llm_title_top_n"] = label
         return sources
 
     def get_matching_group_title_style_rule(
@@ -1264,7 +1299,7 @@ class PluginConfig:
         for field_name, raw_val in list(overrides.items()):
             is_reset = (
                 raw_val is None
-                or (field_name in {"rand", "rank_trend_days"} and int(raw_val or 0) <= 0)
+                or (field_name in {"rand", "rank_trend_days", "llm_title_top_n"} and int(raw_val or 0) <= 0)
                 or (
                     field_name
                     in {
@@ -1351,6 +1386,10 @@ class PluginConfig:
         if "llm_refresh_period" in overrides:
             target_task.llm_refresh_period = TimerTaskConfig.normalize_optional_choice(
                 overrides["llm_refresh_period"]
+            )
+        if "llm_title_top_n" in overrides:
+            target_task.llm_title_top_n = TimerTaskConfig.normalize_optional_int(
+                overrides["llm_title_top_n"], 1, 100
             )
 
         if created_new:

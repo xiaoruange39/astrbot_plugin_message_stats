@@ -47,6 +47,7 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 - `#设置发言榜贴表情 [开/关 / 跟随全局]` - 单独设置本群是否将 QQ 群贴表情回应计入发言次数（别名：`#设置贴表情统计`）
 - `#设置发言榜头衔风格 [风格 / 跟随全局]` - 单独设置本群的 LLM 头衔风格（如 `抽象`、`文艺`、`修仙`、`中二`、`赛博`、`打工人`、`默认`；别名：`#设置头衔风格`）
 - `#设置发言榜头衔周期 [天/星期/月/增量 / 跟随全局 / 全局 <周期>]` - 单独设置本群（或全局默认）LLM 头衔自动刷新周期（别名：`#设置头衔刷新周期`、`#设置头衔周期`）
+- `#设置发言榜头衔名额 [1-100 / 0(全部) / 跟随全局 / 全局 <名额>]` - 限制仅排行榜前 N 名参与 LLM 头衔生成/刷新与 QQ 群头衔下发（别名：`#设置头衔名额`、`#设置头衔前几名`）
 - `#备份群头衔` - 手动立即备份本群所有成员当前的原始 QQ 群专属头衔（别名：`#备份专属头衔`，仅机器人为 QQ 群主时生效）
 - `#恢复群头衔 [@某人 或 QQ号]` - 将本群全体（或指定成员）由插件下发的 QQ 专属头衔一键还原为备份的原头衔（别名：`#恢复原头衔`、`#还原群头衔`）
 - `#设置发言榜图片 [模式]` - 设置显示模式（1=图片，0=文字）
@@ -109,7 +110,7 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `theme` | string | `default` | 全局默认排行榜与个人卡片主题风格：`default`/`cartoon_light`（手绘卡通浅色）、`cartoon_dark`（手绘卡通深色）、`liquid_glass`（液态玻璃）、`liquid_glass_dark`（液态玻璃暗色）、`snow`（晴雪）、`snow_dark`（雪夜）、`scrapbook`（活泼手记贴纸浅色）、`scrapbook_dark`（活泼手记贴纸深色）、`geek`（极客 CLI 深色）、`geek_light`（极客 CLI 浅色） |
+| `theme` | string | `default` | 全局默认排行榜与个人卡片主题风格：`default`/`cartoon_light`（手绘卡通浅色）、`cartoon_dark`（手绘卡通深色）、`liquid_glass`（液态玻璃）、`liquid_glass_dark`（液态玻璃暗色）、`snow`（晴雪）、`snow_dark`（雪夜）、`scrapbook`（手记浅色）、`scrapbook_dark`（手记深色）、`geek`（极客深色）、`geek_light`（极客浅色） |
 | `font_path` | string | `` | 自定义图片字体路径，支持绝对路径或相对插件目录路径；极客与手记主题使用各自内置免费商用专属字体，其余主题留空使用默认字体 |
 | `auto_theme_switch` | bool | `false` | 按时间切换所选主题的深浅色版本（如白天 `scrapbook` / `geek_light` / `snow`，夜间 `scrapbook_dark` / `geek` / `snow_dark`） |
 | `theme_switch_light_time` | string | `06:00` | 浅色主题开始时间，格式 HH:MM |
@@ -134,10 +135,12 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 | `llm_max_retries` | int | `2` | LLM 调用失败时的重试次数 |
 | `llm_min_daily_messages` | int | `0` | 头衔刷新最小发言增量阈值（0 表示新周期内有新发言即刷新） |
 | `llm_refresh_period` | string | `daily` | 全局默认头衔自动刷新周期：`daily`（按天）、`weekly`（按星期，每周一为界）、`monthly`（按月，每月1日为界）、`increment`（仅按累计发言增量），可在 `timer_tasks` 中按群单独覆盖 |
+| `llm_title_top_n` | int | `0` | 仅前 N 名生成/刷新头衔与下发 QQ 群头衔（`0` = 不额外限制，跟随排行榜显示人数 `rand`），可在 `timer_tasks` 中按群单独覆盖 |
 | `llm_cache_message_content` | bool | `false` | 是否环形缓存群友近期纯文本发言，用于结合真实聊天内容与口头禅生成头衔（关闭时不记录任何发言文本） |
 | `llm_max_cached_messages` | int | `30` | 开启发言内容缓存后，每位成员最多保留的近期文本条数（5-100） |
 | `llm_enable_on_manual` | bool | `false` | 手动查询排行榜时也调用LLM分析（会产生Token消耗） |
 | `llm_sync_qq_title` | bool | `false` | 生成新头衔时同步下发为群友真实的 QQ 群专属头衔（仅 OneBot v11 / `aiocqhttp` 平台且机器人为 QQ 群主时生效；开启/下发前自动备份原头衔，关闭后自动无损还原） |
+| `llm_sync_qq_title_interval` | int | `3` | 下发/恢复 QQ 群专属头衔时的防风控基础间隔秒数（1-30 秒，实际附带 `0.85x~1.35x` 随机抖动，且跨群全局串行排队、自动去重与风控熔断） |
 | `llm_title_blocked_users` | list | `[]` | 头衔生成黑名单（支持纯 `用户ID` 全群生效或 `群号:用户ID` 单群生效），列表内成员仍正常统计发言与上榜，但不会生成或下发头衔 |
 
 ### 配置方式
@@ -162,7 +165,8 @@ git clone https://github.com/xiaoruange39/astrbot_plugin_message_stats.git
 - **按周期自动刷新（`llm_refresh_period`）**：支持 `daily`（按天）、`weekly`（按星期，周一为界）、`monthly`（按月，1 日为界）或 `increment`（仅按发言增量）刷新；同一周期内不重复消耗 Token，完全未发言的沉默群友也不会无故重刷。
 - **基于聊天内容生成头衔（`llm_cache_message_content`）**：插件默认仅统计发言次数与贴图计数、不保存任何聊天文本；开启此开关后，会在独立的 `message_contents/` 环形缓存中保留每人最近 N 条（`llm_max_cached_messages`，默认 30 条）清洗后的纯文本发言，让 LLM 结合群友常聊的话题、爱好与口头禅生成高度个性化的头衔。
 - **同步下发为 QQ 群专属头衔（`llm_sync_qq_title`）与原头衔自动备份恢复**：开启后，群友每次获得新生成的头衔时，插件会通过 OneBot v11（`aiocqhttp`，如 NapCat / Lagrange）调用 `set_group_special_title` 将头衔真实下发到群友名字旁。
-  - 🛡️ **原头衔自动备份与关闭还原**：插件启动时及每次首次下发前会自动将成员原有的 QQ 群专属头衔缓存至 `qq_title_backups.json`（带写保护锁，跨天多次刷新绝不覆盖真正的原头衔）；后续关闭 `llm_sync_qq_title` 开关（或管理员发送 `/恢复群头衔`）时，会自动为所有被插件修改过的成员还原其原始专属头衔（原无头衔的成员自动清空还原）。
+  - 🏅 **仅前 N 名刷新头衔（`llm_title_top_n`）**：可在全局或单群规则中限定仅排行榜前 N 名生成/刷新并下发头衔（也支持管理员发送 `/设置发言榜头衔名额 10`），节省 Token 并从源头降低写接口频率。
+  - 🛡️ **原头衔自动备份、关闭还原与五重防风控**：插件启动/OneBot 连入时及首次下发前会自动将成员原有 QQ 群专属头衔备份至 `qq_title_backups.json`（带写保护锁，跨天多次刷新绝不覆盖原头衔），关闭开关或执行 `/恢复群头衔` 时自动无损还原；下发与恢复内置防风控间隔（`llm_sync_qq_title_interval`，默认 3 秒 + `0.85x~1.35x` 随机抖动）、跨群全局串行队列、相同头衔去重、连续失败/风控熔断保护，且不阻塞排行榜发图。
   - 🚫 **头衔生成黑名单（`llm_title_blocked_users`）**：不想参与头衔玩法的群友可在群内发送 `/不想玩头衔` 自助退出（管理员也可 `@某人` 或在 Web 面板填写 `用户ID` / `群号:用户ID`），屏蔽后不影响正常的发言次数统计与榜单排名，且若此前已下发过插件头衔会自动还原其原群头衔。
   - ⚠️ **权限说明**：QQ 官方限制只有 **QQ 群主** 才能设置群成员专属头衔；若机器人在某群仅为管理员/普通成员，或该群属于 QQ 官方 Bot / Telegram / Discord / 飞书平台，插件会自动跳过下发，不影响排行榜正常推送。
 
@@ -216,12 +220,12 @@ astrbot_plugin_message_stats/
 │   ├── snow_base.html # 晴雪 / 雪夜共用的静态雪景（内嵌 SVG）
 │   ├── rank_template_snow.html # 下雪主题排行榜
 │   ├── personal_stats_snow.html # 下雪主题个人统计卡
-│   ├── scrapbook_base.html # 活泼手记贴纸主题共用横线线圈笔记本与手工剪裁贴纸画布
-│   ├── rank_template_scrapbook.html # 活泼手记贴纸主题排行榜（单行手写记录 + 荧光笔头衔 + 高频表情包贴纸）
-│   ├── personal_stats_scrapbook.html # 活泼手记贴纸主题个人统计卡
-│   ├── geek_base.html # 极客 CLI 终端 TUI 共用样式
-│   ├── rank_template_geek.html # 极客 CLI 终端主题排行榜
-│   └── personal_stats_geek.html # 极客 CLI 终端主题个人统计卡
+│   ├── scrapbook_base.html # 手记主题共用横线线圈笔记本与贴纸画布
+│   ├── rank_template_scrapbook.html # 手记主题排行榜（单行手写记录 + 荧光笔头衔 + 高频表情包贴纸）
+│   ├── personal_stats_scrapbook.html # 手记主题个人统计卡
+│   ├── geek_base.html # 极客主题 CLI 终端共用样式
+│   ├── rank_template_geek.html # 极客主题排行榜
+│   └── personal_stats_geek.html # 极客主题个人统计卡
 └── utils/                # 工具模块
     ├── __init__.py
     ├── data_manager.py   # 数据管理

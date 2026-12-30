@@ -66,7 +66,7 @@ def _install_feature_methods(*feature_classes):
     return decorator
 
 
-@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.3.0")
+@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.3.1")
 @_install_feature_methods(WebPanelMixin, StatsMixin, RankingMixin, HelpMixin)
 class MessageStatsPlugin(Star):
     """群发言统计插件
@@ -1278,10 +1278,10 @@ class MessageStatsPlugin(Star):
         "liquid_glass_dark": "液态玻璃（深色）",
         "snow": "晴雪（浅色）",
         "snow_dark": "雪夜（深色）",
-        "scrapbook": "活泼手记贴纸（浅色）",
-        "scrapbook_dark": "活泼手记贴纸（深色）",
-        "geek": "极客精密（黑曜石深色）",
-        "geek_light": "极客精密（实验室浅色）",
+        "scrapbook": "手记（浅色）",
+        "scrapbook_dark": "手记（深色）",
+        "geek": "极客（深色）",
+        "geek_light": "极客（浅色）",
     }
 
     _THEME_INPUT_ALIASES = {
@@ -1517,6 +1517,10 @@ class MessageStatsPlugin(Star):
         )
         blocked_text = f"{blocked_cnt} 人已屏蔽头衔" if blocked_cnt > 0 else "暂无"
 
+        title_top_n = max(0, int(getattr(eff_cfg, "llm_title_top_n", 0) or 0))
+        top_n_text = f"仅前 {title_top_n} 名" if title_top_n > 0 else f"全部上榜成员（前 {eff_cfg.rand} 名）"
+        sync_interval = getattr(root_cfg, "llm_sync_qq_title_interval", 3)
+
         prefix = (self._get_wake_prefixes() or ["/"])[0]
         return (
             f"⚙️ 本群发言榜独立配置状态\n"
@@ -1527,6 +1531,8 @@ class MessageStatsPlugin(Star):
             f"• 贴表情统计：{reaction_text}（{sources['count_emoji_reactions']}）\n"
             f"• 头衔风格：{eff_style_label}（{sources['title_style']}）\n"
             f"• 头衔刷新周期：{period_label}（{sources['llm_refresh_period']}）\n"
+            f"• 头衔刷新名额：{top_n_text}（{sources['llm_title_top_n']}）\n"
+            f"• QQ头衔下发间隔：{sync_interval} 秒（带随机抖动与风控熔断）\n"
             f"• 消息内容分析：{cache_text}\n"
             f"• 头衔黑名单：{blocked_text}（可发 {prefix}不想玩头衔 自助退出）\n"
             f"━━━━━━━━━━━━━━\n"
@@ -1536,7 +1542,8 @@ class MessageStatsPlugin(Star):
             f"• {prefix}设置发言榜趋势 开/关/天数(2-30)\n"
             f"• {prefix}设置发言榜贴表情 开/关\n"
             f"• {prefix}设置发言榜头衔风格 抽象/文艺/修仙/...\n"
-            f"• {prefix}设置发言榜头衔周期 天/星期/月/增量"
+            f"• {prefix}设置发言榜头衔周期 天/星期/月/增量\n"
+            f"• {prefix}设置发言榜头衔名额 10（或 0/跟随全局）"
         )
 
     @filter.command("发言榜头衔风格", alias={"查看头衔风格", "当前头衔风格", "本群发言榜设置", "发言榜本群设置"})
@@ -1882,6 +1889,124 @@ class MessageStatsPlugin(Star):
             async for result in self._yield_stop_command_event(event):
                 yield result
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置发言榜头衔名额", alias={"设置头衔名额", "设置头衔前几名", "设置头衔人数"})
+    async def set_llm_title_top_n_cmd(self, event: AstrMessageEvent, top_n_arg: str = ""):
+        """设置仅对排行榜前 N 名生成/刷新头衔（默认对当前群独立生效，支持 0/全部、跟随全局 或 全局 <数字>）"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            umo = (
+                getattr(event, "unified_msg_origin", "")
+                or (self.group_unified_msg_origins.get(group_id, "") if group_id else "")
+            )
+            raw_arg = str(top_n_arg or "").strip()
+            if hasattr(event, "message_str") and event.message_str:
+                parts = event.message_str.split(maxsplit=1)
+                if len(parts) > 1:
+                    raw_arg = parts[1].strip()
+
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+            eff_cfg = (
+                self.plugin_config.resolve_for_group(group_id, umo)
+                if group_id
+                else self.plugin_config
+            )
+            curr_n = max(0, int(getattr(eff_cfg, "llm_title_top_n", 0) or 0))
+            if not raw_arg:
+                curr_desc = f"仅前 {curr_n} 名" if curr_n > 0 else f"全部上榜成员（前 {eff_cfg.rand} 名）"
+                yield event.plain_result(
+                    f"🏅 本群当前头衔刷新名额：{curr_desc}\n"
+                    f"用法示例：\n"
+                    f"• 仅前 10 名刷新头衔：{prefix}设置发言榜头衔名额 10\n"
+                    f"• 恢复跟随全局：{prefix}设置发言榜头衔名额 跟随全局\n"
+                    f"• 修改全局默认（0 = 全部上榜成员）：{prefix}设置发言榜头衔名额 全局 10"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            reset_aliases = {"跟随全局", "重置", "清除", "取消", "reset", "follow_global"}
+            if group_id and (raw_arg.lower() in reset_aliases or raw_arg in reset_aliases):
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, llm_title_top_n=0
+                )
+                await self._persist_group_rules_config()
+                g_n = max(0, int(getattr(self.plugin_config, "llm_title_top_n", 0) or 0))
+                g_desc = f"仅前 {g_n} 名" if g_n > 0 else "全部上榜成员（不额外限制）"
+                yield event.plain_result(f"✅ 已恢复本群头衔刷新名额为跟随全局默认：{g_desc}")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            tokens = raw_arg.split()
+            is_global_target = (not group_id) or (
+                len(tokens) >= 2 and tokens[0] in {"全局", "所有群", "global"}
+            )
+            val_token = (
+                tokens[1].strip()
+                if (len(tokens) >= 2 and tokens[0] in {"全局", "所有群", "global"})
+                else raw_arg
+            )
+
+            if val_token in {"全部", "不限", "不限制", "all"}:
+                num = 0
+            elif val_token.isdigit():
+                num = int(val_token)
+            else:
+                yield event.plain_result(
+                    "❌ 参数无效！请输入 0-100 的整数（0 表示不限/全部上榜成员），或填「跟随全局」/「全局 10」。"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if num < 0 or num > 100:
+                yield event.plain_result("❌ 名额范围需在 0-100 之间（0 表示不额外限制）！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if is_global_target:
+                self.plugin_config.llm_title_top_n = num
+                await self._persist_group_rules_config(extra_top_keys={"llm_title_top_n": num})
+                desc = f"仅前 {num} 名" if num > 0 else "全部上榜成员（不额外限制）"
+                yield event.plain_result(f"✅ 全局默认头衔刷新名额已设置为：{desc}")
+            else:
+                if num == 0:
+                    # 单群设 0 相当于跟随全局；若全局本身 > 0 而希望单群放开全部上榜，直接设为 eff_cfg.rand
+                    g_n = max(0, int(getattr(self.plugin_config, "llm_title_top_n", 0) or 0))
+                    if g_n > 0:
+                        target_val = max(1, min(100, int(eff_cfg.rand or 20)))
+                        self.plugin_config.upsert_group_rule(
+                            group_id, unified_msg_origin=umo, llm_title_top_n=target_val
+                        )
+                        await self._persist_group_rules_config()
+                        yield event.plain_result(
+                            f"✅ 本群头衔刷新名额已单独设为前 {target_val} 名（覆盖全局前 {g_n} 名限制）！"
+                        )
+                    else:
+                        self.plugin_config.upsert_group_rule(
+                            group_id, unified_msg_origin=umo, llm_title_top_n=0
+                        )
+                        await self._persist_group_rules_config()
+                        yield event.plain_result("✅ 本群头衔刷新名额已设为全部上榜成员（跟随全局默认）！")
+                else:
+                    self.plugin_config.upsert_group_rule(
+                        group_id, unified_msg_origin=umo, llm_title_top_n=num
+                    )
+                    await self._persist_group_rules_config()
+                    yield event.plain_result(
+                        f"✅ 本群头衔刷新名额已设置为：仅排行榜前 {num} 名生成/刷新头衔（第 {num + 1} 名起不再刷新与下发）！"
+                    )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"设置头衔刷新名额失败: {e}", exc_info=True)
+            yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
     # ========== QQ 群原专属头衔自动备份/恢复 与 头衔生成黑名单 ==========
 
     async def _reconcile_qq_title_backups_and_restores(self, wait_seconds: float = 0.0) -> None:
@@ -1896,6 +2021,7 @@ class MessageStatsPlugin(Star):
                 await backup_store.ensure_loaded()
 
                 sync_on = bool(getattr(self.plugin_config, "llm_sync_qq_title", False))
+                sync_interval = float(getattr(self.plugin_config, "llm_sync_qq_title_interval", 3) or 0)
 
                 # 1) 若关闭了「同步下发头衔到 QQ 群专属头衔」且存在曾被插件修改过的头衔记录，自动恢复回原头衔
                 if not sync_on and backup_store.has_any_plugin_modified():
@@ -1903,6 +2029,7 @@ class MessageStatsPlugin(Star):
                         context=self.context,
                         backup_store=backup_store,
                         group_umo_map=self.group_unified_msg_origins,
+                        delay_seconds=sync_interval,
                     )
                     if restored > 0:
                         self.logger.info(
@@ -1924,6 +2051,7 @@ class MessageStatsPlugin(Star):
                                 group_id=gid,
                                 user_ids=newly_blocked,
                                 group_umo_map=self.group_unified_msg_origins,
+                                delay_seconds=sync_interval,
                             )
                             for uid in newly_blocked:
                                 await self._clear_user_persisted_llm_title(gid, uid)
@@ -2317,6 +2445,7 @@ class MessageStatsPlugin(Star):
                 return
 
             umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            sync_interval = float(getattr(self.plugin_config, "llm_sync_qq_title_interval", 3) or 0)
             restored = await restore_qq_group_special_titles(
                 context=self.context,
                 backup_store=backup_store,
@@ -2324,6 +2453,7 @@ class MessageStatsPlugin(Star):
                 unified_msg_origin=umo,
                 group_umo_map=self.group_unified_msg_origins,
                 event=event,
+                delay_seconds=sync_interval,
             )
             if restored > 0:
                 yield event.plain_result(
