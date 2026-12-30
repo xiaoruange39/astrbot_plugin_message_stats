@@ -1,0 +1,15 @@
+Bundled Open-Source Commercial-Free Fonts for Geek Theme (SIL Open Font License 1.1)
+====================================================================================
+
+1. Chakra Petch (chakra-petch-600.woff2, chakra-petch-700.woff2)
+   Copyright (c) 2018, Cadson Demak (https://github.com/cadsondemak/Chakra-Petch)
+   Licensed under the SIL Open Font License, Version 1.1 (https://scripts.sil.org/OFL).
+
+2. Glow Sans SC / 未来荧黑 (glow-sans-sc-500.woff, glow-sans-sc-700.woff)
+   Copyright (c) 2020, Welai (https://github.com/welai/glow-sans), derived from Source Han Sans & Fira Sans.
+   Licensed under the SIL Open Font License, Version 1.1 (https://scripts.sil.org/OFL).
+
+SIL OPEN FONT LICENSE Version 1.1 Summary:
+Permission is hereby granted, free of charge, to any person obtaining a copy of the Font Software,
+to use, study, copy, merge, embed, modify, redistribute, and sell modified and unmodified copies
+of the Font Software, including free commercial use, subject to the terms of the SIL Open Font License v1.1.

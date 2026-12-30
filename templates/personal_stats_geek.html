@@ -1,0 +1,206 @@
+{% extends 'geek_base.html' %}
+{% set is_dark = data.is_dark %}
+{% set geek_font_css = data.geek_font_css %}
+{% set current_time = data.current_time %}
+{% block title %}个人发言 CLI 面板{% endblock %}
+{% block styles %}
+    body { padding: 10px; }
+    #inspect-root { position: relative; }
+    .prompt-line {
+        padding: 8px 14px;
+        background: var(--term-sub);
+        border-bottom: 1px dashed var(--border);
+        font-size: 12px;
+    }
+    .p-user { color: var(--prompt-user); font-weight: 700; }
+    .p-path { color: var(--prompt-path); font-weight: 700; }
+    .p-flag { color: var(--prompt-flag); }
+    .p-val { color: var(--prompt-str); }
+
+    /* neofetch / fastfetch 风格用户信息头 */
+    .fetch-head {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 14px 16px;
+        border-bottom: 1px solid var(--border);
+    }
+    .fetch-avt {
+        width: 56px;
+        height: 56px;
+        border: 1px solid var(--accent);
+        border-radius: 2px;
+        overflow: hidden;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 22px;
+        font-weight: 700;
+        background: var(--term-sub);
+        color: var(--accent);
+    }
+    .fetch-avt img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .fetch-info { flex: 1; min-width: 0; }
+    .fetch-host {
+        font-size: 18px;
+        font-weight: 700;
+        color: var(--ink-bright);
+        margin-bottom: 2px;
+    }
+    .fetch-uid {
+        font-size: 12px;
+        color: var(--muted);
+        margin-bottom: 5px;
+    }
+    .fetch-rank {
+        padding: 4px 10px;
+        border: 1px solid var(--accent);
+        background: var(--accent-soft);
+        border-radius: 2px;
+        text-align: right;
+    }
+    .fetch-rank span { display: block; font-size: 10px; font-weight: 700; color: var(--muted); }
+    .fetch-rank b { font-size: 20px; font-weight: 700; color: var(--accent); line-height: 1.1; }
+
+    /* TUI 主指标盒 */
+    .fetch-hero {
+        margin: 14px 16px 10px;
+        padding: 11px 14px 10px;
+        border: 1px solid var(--border);
+        border-radius: 2px;
+        background: var(--term-sub);
+        position: relative;
+    }
+    .hero-legend {
+        position: absolute;
+        top: -8px;
+        left: 10px;
+        padding: 0 6px;
+        background: var(--term-bg);
+        font-size: 10.5px;
+        font-weight: 700;
+        color: var(--muted);
+        letter-spacing: 0.06em;
+    }
+    .hero-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        margin-bottom: 7px;
+    }
+    .hero-num {
+        font-size: 28px;
+        font-weight: 700;
+        color: var(--ink-bright);
+        line-height: 1.05;
+    }
+    .hero-num small { font-size: 12px; color: var(--muted); margin-left: 5px; }
+    .hero-share { font-size: 13px; font-weight: 700; color: var(--accent); }
+    .cli-bar {
+        position: relative;
+        height: 9px;
+        background: var(--cell-off);
+        overflow: hidden;
+    }
+    .cli-bar::after {
+        content: '';
+        position: absolute;
+        inset: 0;
+        background-image: repeating-linear-gradient(
+            90deg,
+            transparent 0px,
+            transparent 8px,
+            var(--term-sub) 8px,
+            var(--term-sub) 10px
+        );
+    }
+    .cli-bar i { display: block; height: 100%; background: var(--accent); }
+
+    /* CLI 树状键值输出 */
+    .tree-box {
+        padding: 2px 16px 12px;
+        font-size: 13.5px;
+    }
+    .tree-row {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        padding: 4px 0;
+    }
+    .tree-branch { color: var(--border); flex-shrink: 0; }
+    .tree-key { color: var(--muted); flex-shrink: 0; }
+    .tree-dots {
+        flex: 1;
+        border-bottom: 1px dotted var(--border);
+        transform: translateY(-3px);
+    }
+    .tree-val { font-weight: 700; color: var(--ink-bright); font-size: 15px; }
+{% endblock %}
+{% block body %}
+<div id="inspect-root">
+    <div class="term-window">
+        <div class="term-titlebar">
+            <div class="wm-controls">
+                <span class="wm-dot wm-close"></span>
+                <span class="wm-dot wm-min"></span>
+                <span class="wm-dot wm-max"></span>
+                <span class="tty-title" style="margin-left:5px;">tty0 — NODE.INSPECT</span>
+            </div>
+            <span>utf-8</span>
+        </div>
+
+        <div class="prompt-line">
+            <span class="p-user">astrbot</span>:<span class="p-path">~</span>$ msgstats inspect <span class="p-flag">--uid</span> <span class="p-val">{{ data.user_id }}</span><span class="cursor-block"></span>
+        </div>
+
+        <div class="fetch-head">
+            <div class="fetch-avt">
+                {% if data.avatar_url %}<img src="{{ data.avatar_url }}" alt="">
+                {% else %}{{ data.nickname[0] if data.nickname else '?' }}{% endif %}
+            </div>
+            <div class="fetch-info">
+                <div class="fetch-host clip">{{ data.nickname }}</div>
+                <div class="fetch-uid clip">uid:{{ data.user_id }}</div>
+                {{ render_cli_tag(data.llm_title, data.llm_color) }}
+            </div>
+            <div class="fetch-rank">
+                <span>RANK</span>
+                <b>#{{ '%02d'|format(data.rank | int) }}</b>
+            </div>
+        </div>
+
+        <div class="fetch-hero">
+            <span class="hero-legend">CUMULATIVE_OUTPUT</span>
+            <div class="hero-row">
+                <div class="hero-num">{{ data.total }}<small>msgs</small></div>
+                {% if data.percentage is defined %}
+                <span class="hero-share">share:{{ data.percentage }}%</span>
+                {% endif %}
+            </div>
+            {% if data.percentage is defined %}
+            <div class="cli-bar"><i style="width: {{ [3, data.percentage | float] | max }}%"></i></div>
+            {% endif %}
+        </div>
+
+        <div class="tree-box">
+            <div class="tree-row"><span class="tree-branch">├──</span><span class="tree-key">01 // TODAY</span><span class="tree-dots"></span><span class="tree-val">{{ data.daily }}</span></div>
+            <div class="tree-row"><span class="tree-branch">├──</span><span class="tree-key">02 // YESTERDAY</span><span class="tree-dots"></span><span class="tree-val">{{ data.yesterday }}</span></div>
+            <div class="tree-row"><span class="tree-branch">├──</span><span class="tree-key">03 // THIS_WEEK</span><span class="tree-dots"></span><span class="tree-val">{{ data.weekly }}</span></div>
+            <div class="tree-row"><span class="tree-branch">├──</span><span class="tree-key">04 // THIS_MONTH</span><span class="tree-dots"></span><span class="tree-val">{{ data.monthly }}</span></div>
+            <div class="tree-row"><span class="tree-branch">├──</span><span class="tree-key">ACTIVE_DAYS</span><span class="tree-dots"></span><span class="tree-val">{{ data.active_days }}d</span></div>
+            <div class="tree-row"><span class="tree-branch">└──</span><span class="tree-key">LAST_SIGNAL</span><span class="tree-dots"></span><span class="tree-val">{{ data.last_date or 'N/A' }}</span></div>
+        </div>
+
+        <footer class="tmux-bar">
+            <div class="tmux-left">
+                <span class="tmux-mode">CLI</span>
+                <span class="tmux-seg">{{ current_time }}</span>
+            </div>
+            <div class="tmux-right">
+                <span class="tmux-seg-r exit-ok">exit 0</span>
+            </div>
+        </footer>
+    </div>
+</div>
+{% endblock %}

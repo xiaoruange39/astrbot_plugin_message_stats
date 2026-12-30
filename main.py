@@ -25,11 +25,18 @@ from .utils.event_snapshot import (
     extract_group_message_snapshot,
     should_skip_emoji_reaction_event,
 )
+from .utils.message_content_store import extract_clean_message_text
+from .utils.sticker_stats_store import extract_sticker_items_from_event
 from .utils.qq_official_helper import (
     cache_official_author_profile,
     is_official_platform,
     official_author_profile,
     official_avatar_url,
+)
+from .utils.qq_title_helper import (
+    resolve_aiocqhttp_clients,
+    restore_qq_group_special_titles,
+    snapshot_qq_group_original_titles,
 )
 from .utils.web_panel_mixin import WebPanelMixin
 from .utils.stats_mixin import StatsMixin
@@ -59,7 +66,7 @@ def _install_feature_methods(*feature_classes):
     return decorator
 
 
-@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.2.8")
+@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.3.0")
 @_install_feature_methods(WebPanelMixin, StatsMixin, RankingMixin, HelpMixin)
 class MessageStatsPlugin(Star):
     """群发言统计插件
@@ -201,6 +208,7 @@ class MessageStatsPlugin(Star):
         
         # 里程碑目标 set 缓存
         self._milestone_set: Set[int] = set(getattr(self.plugin_config, 'milestone_targets', []))
+        self._qq_title_reconcile_lock = asyncio.Lock()
 
     def _schedule_file_cleanup(self, file_path: str, delay_seconds: int = 300):
         if file_path:
@@ -243,10 +251,43 @@ class MessageStatsPlugin(Star):
                 config_dict['timer_tasks'] = [{
                     "__template_key": "rank_push",
                     "enabled": config_dict.get('timer_enabled', False),
+                    "push_enabled": True,
                     "push_time": config_dict.get('timer_push_time', '09:00'),
                     "target_groups": config_dict.get('timer_target_groups', []),
                     "rank_type": config_dict.get('timer_rank_type', 'daily')
                 }]
+
+            # 自动融合迁移旧版独立「按群单独设置头衔风格」规则到统一群组配置与定时列表 timer_tasks
+            legacy_group_styles = config_dict.get('llm_group_title_styles')
+            if isinstance(legacy_group_styles, list) and legacy_group_styles:
+                merged_tasks = list(config_dict.get('timer_tasks') or [])
+                migrated_any = False
+                for item in legacy_group_styles:
+                    if not isinstance(item, dict):
+                        continue
+                    targets = item.get('target_groups') or item.get('group_ids') or []
+                    if not targets:
+                        continue
+                    merged_tasks.append({
+                        "__template_key": "group_override",
+                        "rule_name": "迁移的群头衔风格规则",
+                        "enabled": bool(item.get('enabled', True)),
+                        "apply_to_all_groups": False,
+                        "target_groups": targets,
+                        "push_enabled": False,
+                        "title_style": str(item.get('title_style', 'abstract') or 'abstract'),
+                        "custom_prompt": str(item.get('custom_prompt', '') or ''),
+                    })
+                    migrated_any = True
+                if migrated_any:
+                    config_dict['timer_tasks'] = merged_tasks
+                    config_dict['llm_group_title_styles'] = []
+                    try:
+                        if hasattr(self.config, '__setitem__'):
+                            self.config['timer_tasks'] = merged_tasks
+                            self.config['llm_group_title_styles'] = []
+                    except Exception:
+                        pass
 
             # 如果 llm_system_prompt 为空，回填默认提示词
             # 用户保存 Web 配置后空值会被持久化，升级时也不会被 schema 默认值覆盖
@@ -280,9 +321,59 @@ class MessageStatsPlugin(Star):
     IMAGE_MODE_ENABLE_ALIASES = {'1', 'true', '开', 'on', 'yes'}
     IMAGE_MODE_DISABLE_ALIASES = {'0', 'false', '关', 'off', 'no'}
     
+    async def _sync_onebot_groups_from_client(self, cqhttp, client, self_id_hint=None) -> int:
+        """从已连接的 OneBot 客户端自动拉取所有 QQ 群列表，预热 UMO 与群名称缓存。"""
+        try:
+            meta = cqhttp.meta() if hasattr(cqhttp, "meta") and callable(cqhttp.meta) else None
+            platform_id = str(getattr(meta, "id", "") or "aiocqhttp").strip()
+            api_obj = getattr(client, "api", None)
+            if not (api_obj and hasattr(api_obj, "call_action")):
+                return 0
+            extra_kwargs = {}
+            if self_id_hint:
+                try:
+                    extra_kwargs["self_id"] = int(str(self_id_hint).strip())
+                except ValueError:
+                    pass
+            elif isinstance(getattr(client, "_wsr_api_clients", None), dict) and client._wsr_api_clients:
+                first_sid = str(next(iter(client._wsr_api_clients.keys())) or "").strip()
+                if first_sid.isdigit():
+                    extra_kwargs["self_id"] = int(first_sid)
+
+            group_list = await api_obj.call_action("get_group_list", **extra_kwargs)
+            if isinstance(group_list, dict) and isinstance(group_list.get("data"), list):
+                group_list = group_list["data"]
+            if not isinstance(group_list, list):
+                return 0
+
+            synced_groups = 0
+            for grp in group_list:
+                if not isinstance(grp, dict):
+                    continue
+                gid = str(grp.get("group_id", "") or "").strip()
+                gname = str(grp.get("group_name", "") or "").strip()
+                if not gid:
+                    continue
+                umo_val = f"{platform_id}:GroupMessage:{gid}"
+                if gid not in self.group_unified_msg_origins:
+                    self.group_unified_msg_origins[gid] = umo_val
+                    self.group_unified_msg_origins[umo_val] = umo_val
+                    self._umo_dirty = True
+                    synced_groups += 1
+                if gname:
+                    self._remember_group_name(gid, gname)
+            if synced_groups > 0:
+                self.logger.info(
+                    f"✅ 已从 OneBot 自动同步 {synced_groups} 个已存在 QQ 群的会话标识与群名"
+                )
+            return synced_groups
+        except Exception as e:
+            self.logger.debug(f"自动拉取 OneBot 群列表跳过: {e}")
+            return 0
+
     @filter.on_astrbot_loaded()
     async def on_astrbot_loaded(self):
-        """AstrBot 加载完成后注册戳一戳事件监听（仅 aiocqhttp 平台）"""
+        """AstrBot 加载完成后注册戳一戳与 OneBot 反向 WS 连接就绪监听（仅 aiocqhttp 平台）"""
         try:
             platform_manager = getattr(self.context, "platform_manager", None)
             if platform_manager and hasattr(platform_manager, "get_insts"):
@@ -301,7 +392,20 @@ class MessageStatsPlugin(Star):
             client = cqhttp.get_client()
             if not client:
                 return
-            
+
+            # 若此时反向 WS 已就绪（如热重载场景），立即同步一次群列表与头衔备份
+            await self._sync_onebot_groups_from_client(cqhttp, client)
+
+            # 注册反向 WebSocket 连接建立回调：冷启动时 NapCat/Lagrange 连入后自动同步群列表并预备份原群头衔
+            if hasattr(client, "on_websocket_connection") and callable(client.on_websocket_connection):
+                @client.on_websocket_connection
+                async def on_onebot_ws_connected(ws_event):
+                    sid = getattr(ws_event, "self_id", None)
+                    await self._sync_onebot_groups_from_client(cqhttp, client, self_id_hint=sid)
+                    asyncio.create_task(
+                        self._reconcile_qq_title_backups_and_restores(wait_seconds=1.0)
+                    )
+
             @client.on_notice()
             async def on_poke(event):
                 try:
@@ -316,8 +420,9 @@ class MessageStatsPlugin(Star):
                         await self._record_message_stats(gid, uid, f"用户{uid}")
                 except Exception as e:
                     self.logger.debug(f"戳一戳处理异常: {e}")
-            
-            self.logger.info("✅ 戳一戳统计监听注册成功")
+
+            self.logger.info("✅ 戳一戳统计与 OneBot 连接就绪监听注册成功")
+            asyncio.create_task(self._reconcile_qq_title_backups_and_restores(wait_seconds=0.8))
         except Exception as e:
             self.logger.info(f"戳一戳监听注册失败（非 aiocqhttp 平台）: {e}")
 
@@ -360,6 +465,9 @@ class MessageStatsPlugin(Star):
             
             # 启动后台批量保存任务（优化A）
             await self._start_background_save()
+
+            # 后台协调 QQ 群原专属头衔预备份与开关关闭/黑名单后的自动恢复
+            asyncio.create_task(self._reconcile_qq_title_backups_and_restores(wait_seconds=1.2))
             
             self.logger.info("群发言统计插件初始化完成")
             
@@ -395,13 +503,13 @@ class MessageStatsPlugin(Star):
         # 更新插件配置（从AstrBot配置转换）
         self.plugin_config = self._attach_font_dirs(self._convert_to_plugin_config())
         
-        # 同步更新缓存 set
+        # 同步更新缓存 set（支持纯群号与 UMO 选择器格式）并自动预加载 AstrBot 已存在的群聊
         self._milestone_set = set(self.plugin_config.milestone_targets)
-        self._blocked_user_set = set(str(uid) for uid in self.plugin_config.blocked_users)
-        self._blocked_group_set = set(str(gid) for gid in self.plugin_config.blocked_groups)
+        self._init_blocked_sets()
+        self._preload_known_groups_from_astrbot_db()
         
         # 创建图片生成器
-        self.image_generator = ImageGenerator(self.plugin_config)
+        self.image_generator = ImageGenerator(self.plugin_config, data_manager=self.data_manager)
         
         # 初始化图片生成器
         try:
@@ -602,16 +710,23 @@ class MessageStatsPlugin(Star):
         if self._is_bot_message(event, user_id):
             return
         
-        # 检查群聊是否在屏蔽列表中
-        if self._is_blocked_group(group_id):
+        # 检查群聊是否在屏蔽列表中（兼容纯群号与 UMO 格式）
+        event_umo = getattr(event, "unified_msg_origin", "") or ""
+        if self._is_blocked_group(group_id, event_umo):
             if self.plugin_config.detailed_logging_enabled:
                 self.logger.debug(f"群聊 {group_id} 在屏蔽列表中，跳过统计")
             return
 
-        # 根据配置决定是否统计贴表情回应事件（如 OneBot/NapCat 的 group_msg_emoji_like）
+        # 根据该群独立解耦配置决定是否统计贴表情回应事件（如 OneBot/NapCat 的 group_msg_emoji_like）
+        group_umo = event_umo or self.group_unified_msg_origins.get(group_id, "")
+        group_cfg = (
+            self.plugin_config.resolve_for_group(group_id, group_umo)
+            if hasattr(self.plugin_config, "resolve_for_group")
+            else self.plugin_config
+        )
         if should_skip_emoji_reaction_event(
             event,
-            count_emoji_reactions=bool(getattr(self.plugin_config, "count_emoji_reactions", False)),
+            count_emoji_reactions=bool(getattr(group_cfg, "count_emoji_reactions", False)),
         ):
             if self.plugin_config.detailed_logging_enabled:
                 self.logger.debug(f"跳过贴表情回应事件统计: group={group_id}, user={user_id}")
@@ -636,9 +751,15 @@ class MessageStatsPlugin(Star):
                 fallback_avatar_url = official_avatar_url(event, user_id)
 
         group_name = await self._cache_group_name(event, group_id, snapshot.group_name)
+        cached_msg_text = None
+        if getattr(self.plugin_config, "llm_cache_message_content", False):
+            cached_msg_text = extract_clean_message_text(event)
+        sticker_items = extract_sticker_items_from_event(event) if is_sticker else None
         await self._record_message_stats(
             group_id, user_id, nickname, group_name or snapshot.group_name, avatar_url,
             is_sticker=is_sticker, fallback_avatar_url=fallback_avatar_url,
+            message_text=cached_msg_text,
+            sticker_items=sticker_items,
         )
 
     # ========== 排行榜命令 ==========
@@ -967,7 +1088,14 @@ class MessageStatsPlugin(Star):
                     await self.image_generator._prefetch_avatars([target_user_data], group_info)
                     avatar_url = self.image_generator._get_avatar_url(target_user_data, nickname, group_info)
                 
+            is_title_blocked = (
+                self.plugin_config.is_user_title_blocked(target_uid, group_id)
+                if hasattr(self.plugin_config, "is_user_title_blocked")
+                else False
+            )
             data = {
+                'group_id': group_id,
+                'unified_msg_origin': getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, ""),
                 'nickname': nickname,
                 'user_id': target_uid,
                 'avatar_url': avatar_url,
@@ -978,8 +1106,8 @@ class MessageStatsPlugin(Star):
                 'monthly': monthly_count,
                 'active_days': active_days,
                 'last_date': target_user_data.last_date,
-                'llm_title': target_user_data.llm_title or target_user_data.display_title,
-                'llm_color': target_user_data.llm_title_color or target_user_data.display_title_color,
+                'llm_title': None if is_title_blocked else (target_user_data.llm_title or target_user_data.display_title),
+                'llm_color': None if is_title_blocked else (target_user_data.llm_title_color or target_user_data.display_title_color),
                 'rank': rank,
                 'percentage': f"{percentage:.1f}",
             }
@@ -1030,42 +1158,62 @@ class MessageStatsPlugin(Star):
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("设置发言榜数量")
     async def set_rank_count(self, event: AstrMessageEvent):
-        """设置排行榜显示人数"""
+        """设置排行榜显示人数（默认针对当前群独立设置，支持 跟随全局 或 全局 <人数>）"""
         try:
-            # 阻止指令执行后框架默认再调用一次 LLM 回复（避免无谓消耗 token）
             event.should_call_llm(False)
-            # 获取群组ID
             group_id = event.get_group_id()
             if not group_id:
                 yield event.plain_result("无法获取群组信息,请在群聊中使用此命令！")
                 return
-            
+
             group_id = str(group_id)
-            
-            # 获取参数
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
             args = event.message_str.split()[1:] if hasattr(event, 'message_str') else []
-            
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+
             if not args:
-                yield event.plain_result("请指定数量！用法:#设置发言榜数量 10")
+                eff_cfg = self.plugin_config.resolve_for_group(group_id, umo)
+                src = self.plugin_config.get_group_override_sources(group_id, umo).get("rand", "跟随全局默认")
+                yield event.plain_result(
+                    f"📊 本群当前排行榜显示人数：{eff_cfg.rand} 人（{src}，全局默认 {self.plugin_config.rand} 人）\n"
+                    f"用法：\n"
+                    f"• 仅设置本群：{prefix}设置发言榜数量 15\n"
+                    f"• 恢复跟随全局：{prefix}设置发言榜数量 跟随全局\n"
+                    f"• 修改全局默认：{prefix}设置发言榜数量 全局 20"
+                )
                 return
-            
-            # 验证数量
+
+            raw_first = args[0].strip()
+            reset_aliases = {"跟随全局", "重置", "清除", "取消", "reset", "follow_global", "0"}
+            if raw_first.lower() in reset_aliases or raw_first in reset_aliases:
+                self.plugin_config.upsert_group_rule(group_id, unified_msg_origin=umo, rand=0)
+                await self._persist_group_rules_config()
+                yield event.plain_result(
+                    f"✅ 已恢复本群排行榜显示人数为跟随全局默认（当前 {self.plugin_config.rand} 人）！"
+                )
+                return
+
+            is_global_target = raw_first in {"全局", "所有群", "global"} and len(args) >= 2
+            num_token = args[1].strip() if is_global_target else raw_first
+
             try:
-                count = int(args[0])
+                count = int(num_token)
                 if count < self.RANK_COUNT_MIN or count > self.MAX_RANK_COUNT:
                     yield event.plain_result(f"数量必须在{self.RANK_COUNT_MIN}-{self.MAX_RANK_COUNT}之间！")
                     return
             except ValueError:
-                yield event.plain_result("数量必须是数字！")
+                yield event.plain_result("数量必须是数字（或填 跟随全局）！")
                 return
-            
-            # 保存配置
-            config = await self.data_manager.get_config()
-            config.rand = count
-            await self.data_manager.save_config(config)
-            
-            yield event.plain_result(f"排行榜显示人数已设置为 {count} 人！")
-            
+
+            if is_global_target:
+                self.plugin_config.rand = count
+                await self._persist_group_rules_config(extra_top_keys={"rand": count})
+                yield event.plain_result(f"✅ 全局默认排行榜显示人数已设置为 {count} 人！")
+            else:
+                self.plugin_config.upsert_group_rule(group_id, unified_msg_origin=umo, rand=count)
+                await self._persist_group_rules_config()
+                yield event.plain_result(f"✅ 本群排行榜显示人数已单独设置为 {count} 人！")
+
         except Exception as e:
             self.logger.error(f"设置排行榜数量失败: {e}", exc_info=True)
             yield event.plain_result("设置失败,请稍后重试")
@@ -1121,6 +1269,1077 @@ class MessageStatsPlugin(Star):
         except Exception as e:
             self.logger.error(f"设置图片模式失败: {e}", exc_info=True)
             yield event.plain_result("设置失败,请稍后重试")
+
+    _THEME_LABELS = {
+        "default": "手绘卡通（默认浅色）",
+        "cartoon_light": "手绘卡通（浅色）",
+        "cartoon_dark": "手绘卡通（深色）",
+        "liquid_glass": "液态玻璃（浅色）",
+        "liquid_glass_dark": "液态玻璃（深色）",
+        "snow": "晴雪（浅色）",
+        "snow_dark": "雪夜（深色）",
+        "scrapbook": "活泼手记贴纸（浅色）",
+        "scrapbook_dark": "活泼手记贴纸（深色）",
+        "geek": "极客精密（黑曜石深色）",
+        "geek_light": "极客精密（实验室浅色）",
+    }
+
+    _THEME_INPUT_ALIASES = {
+        "default": "default",
+        "默认": "default",
+        "cartoon": "cartoon_light",
+        "cartoon_light": "cartoon_light",
+        "卡通": "cartoon_light",
+        "手绘卡通": "cartoon_light",
+        "卡通浅色": "cartoon_light",
+        "cartoon_dark": "cartoon_dark",
+        "卡通深色": "cartoon_dark",
+        "手绘卡通深色": "cartoon_dark",
+        "liquid_glass": "liquid_glass",
+        "glass": "liquid_glass",
+        "液态玻璃": "liquid_glass",
+        "玻璃": "liquid_glass",
+        "liquid_glass_dark": "liquid_glass_dark",
+        "glass_dark": "liquid_glass_dark",
+        "液态玻璃深色": "liquid_glass_dark",
+        "玻璃深色": "liquid_glass_dark",
+        "snow": "snow",
+        "晴雪": "snow",
+        "下雪": "snow",
+        "snow_dark": "snow_dark",
+        "雪夜": "snow_dark",
+        "下雪深色": "snow_dark",
+        "scrapbook": "scrapbook",
+        "手记": "scrapbook",
+        "活泼": "scrapbook",
+        "手账": "scrapbook",
+        "贴纸": "scrapbook",
+        "活泼手记": "scrapbook",
+        "活泼手记贴纸": "scrapbook",
+        "scrapbook_dark": "scrapbook_dark",
+        "手记深色": "scrapbook_dark",
+        "活泼深色": "scrapbook_dark",
+        "手账深色": "scrapbook_dark",
+        "贴纸深色": "scrapbook_dark",
+        "geek": "geek",
+        "极客": "geek",
+        "极客精密": "geek",
+        "极客深色": "geek",
+        "geek_light": "geek_light",
+        "极客浅色": "geek_light",
+        "极客白": "geek_light",
+    }
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置发言榜主题", alias={"设置排行榜主题", "切换发言榜主题"})
+    async def set_rank_theme_cmd(self, event: AstrMessageEvent, theme_arg: str = ""):
+        """快捷切换排行榜与个人统计卡主题风格（默认对当前群独立生效，支持 跟随全局 或 全局 <主题>）"""
+        try:
+            event.should_call_llm(False)
+            raw_arg = str(theme_arg or "").strip()
+            if hasattr(event, "message_str") and event.message_str:
+                parts = event.message_str.split(maxsplit=1)
+                if len(parts) > 1:
+                    raw_arg = parts[1].strip()
+
+            group_id = str(event.get_group_id() or "").strip()
+            umo = (
+                getattr(event, "unified_msg_origin", "")
+                or (self.group_unified_msg_origins.get(group_id, "") if group_id else "")
+            )
+            eff_cfg = (
+                self.plugin_config.resolve_for_group(group_id, umo)
+                if group_id
+                else self.plugin_config
+            )
+            curr_theme = str(getattr(eff_cfg, "theme", "default") or "default")
+            curr_label = self._THEME_LABELS.get(curr_theme, curr_theme)
+            global_theme = str(getattr(self.plugin_config, "theme", "default") or "default")
+            global_label = self._THEME_LABELS.get(global_theme, global_theme)
+            src = (
+                self.plugin_config.get_group_override_sources(group_id, umo).get("theme", "跟随全局默认")
+                if group_id
+                else "全局默认"
+            )
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+
+            if not raw_arg:
+                yield event.plain_result(
+                    f"🎨 本群当前排行榜主题：{curr_label}（{src}）\n"
+                    f"• 全局默认主题：{global_label}\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"可选主题：\n"
+                    f"• 手记（scrapbook）/ 手记深色（scrapbook_dark）\n"
+                    f"• 极客（geek）/ 极客浅色（geek_light）\n"
+                    f"• 晴雪（snow）/ 雪夜（snow_dark）\n"
+                    f"• 液态玻璃（liquid_glass）/ 液态玻璃深色（liquid_glass_dark）\n"
+                    f"• 卡通（cartoon_light）/ 卡通深色（cartoon_dark）\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"用法示例：\n"
+                    f"• 单独设置本群：{prefix}设置发言榜主题 手记\n"
+                    f"• 恢复跟随全局：{prefix}设置发言榜主题 跟随全局\n"
+                    f"• 修改全局默认：{prefix}设置发言榜主题 全局 极客"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            tokens = raw_arg.split()
+            reset_aliases = {"跟随全局", "重置", "清除", "取消", "reset", "follow_global"}
+            if group_id and (raw_arg.lower() in reset_aliases or raw_arg in reset_aliases):
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, theme="follow_global"
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result(
+                    f"✅ 已恢复本群主题为跟随全局默认：{global_label}（{global_theme}）"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            is_global_target = (not group_id) or (
+                len(tokens) >= 2 and tokens[0] in {"全局", "所有群", "global"}
+            )
+            theme_token = " ".join(tokens[1:]).strip() if (len(tokens) >= 2 and tokens[0] in {"全局", "所有群", "global"}) else raw_arg
+
+            target_theme = self._THEME_INPUT_ALIASES.get(theme_token.lower()) or self._THEME_INPUT_ALIASES.get(theme_token)
+            if not target_theme:
+                yield event.plain_result(
+                    "❌ 未识别该主题！\n"
+                    "可用名称：手记（scrapbook）、手记深色（scrapbook_dark）、极客（geek）、极客浅色（geek_light）、"
+                    "晴雪（snow）、雪夜（snow_dark）、液态玻璃（liquid_glass）、卡通（cartoon_light）\n"
+                    "（或填 跟随全局 / 全局 <主题名>）"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            label = self._THEME_LABELS.get(target_theme, target_theme)
+            if is_global_target:
+                self.plugin_config.theme = target_theme
+                await self._persist_group_rules_config(extra_top_keys={"theme": target_theme})
+                yield event.plain_result(
+                    f"✅ 全局默认排行榜与个人统计卡主题已切换为：{label}（{target_theme}）"
+                )
+            else:
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, theme=target_theme
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result(
+                    f"✅ 本群专属排行榜与个人统计卡主题已切换为：{label}（{target_theme}）"
+                )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+        except Exception as e:
+            self.logger.error(f"设置排行榜主题失败: {e}", exc_info=True)
+            yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    async def _persist_group_rules_config(self, extra_top_keys: Optional[dict] = None):
+        """将更新后的统一群组规则列表 timer_tasks（及可选全局键）同步写入插件配置与 AstrBot Web 面板配置。"""
+        config = self.plugin_config
+        if self.image_generator is not None:
+            self.image_generator.config = config
+            self.image_generator._update_template_path()
+        self.data_manager.set_plugin_config(config)
+        await self.data_manager.save_config(config)
+        if self.config is not None:
+            try:
+                serialized_tasks = [task.to_dict() for task in config.timer_tasks]
+                if hasattr(self.config, "__setitem__"):
+                    self.config["timer_tasks"] = serialized_tasks
+                    if "llm_group_title_styles" in self.config:
+                        self.config["llm_group_title_styles"] = [
+                            rule.to_dict() for rule in config.llm_group_title_styles
+                        ]
+                    if extra_top_keys:
+                        for k, v in extra_top_keys.items():
+                            self.config[k] = v
+                if hasattr(self.config, "save_config"):
+                    result = self.config.save_config()
+                    if hasattr(result, "__await__"):
+                        await result
+            except Exception as e:
+                self.logger.warning(f"同步保存 AstrBot 群组规则配置失败: {e}")
+
+    async def _persist_group_title_styles_config(self):
+        """向后兼容别名：同步保存统一群组规则配置。"""
+        await self._persist_group_rules_config()
+
+    def _build_group_title_style_status_text(self, group_id: str, unified_msg_origin: str = "") -> str:
+        """生成当前群组所有独立解耦配置（主题、人数、趋势、贴表情、头衔风格、刷新周期）的状态汇总文本。"""
+        from .utils.llm_analyzer import (
+            REFRESH_PERIOD_LABELS,
+            TITLE_STYLE_LABELS,
+            normalize_refresh_period,
+            normalize_title_style,
+        )
+
+        root_cfg = self.plugin_config
+        eff_cfg = root_cfg.resolve_for_group(group_id, unified_msg_origin)
+        sources = root_cfg.get_group_override_sources(group_id, unified_msg_origin)
+
+        theme_key = str(getattr(eff_cfg, "theme", "default") or "default")
+        theme_label = self._THEME_LABELS.get(theme_key, theme_key)
+
+        eff_style_key = normalize_title_style(eff_cfg.llm_title_style)
+        eff_style_label = TITLE_STYLE_LABELS.get(eff_style_key, eff_style_key)
+
+        period_key = normalize_refresh_period(getattr(eff_cfg, "llm_refresh_period", "daily"))
+        period_label = REFRESH_PERIOD_LABELS.get(period_key, period_key)
+
+        trend_text = (
+            f"开启（总榜近 {eff_cfg.rank_trend_days} 天）"
+            if eff_cfg.rank_trend_enabled
+            else "已关闭"
+        )
+        trend_src = (
+            sources["rank_trend_enabled"]
+            if sources["rank_trend_enabled"] != "跟随全局默认"
+            else sources["rank_trend_days"]
+        )
+        reaction_text = "计入发言次数" if eff_cfg.count_emoji_reactions else "不计入"
+
+        cache_on = bool(getattr(eff_cfg, "llm_cache_message_content", False))
+        max_cached = getattr(eff_cfg, "llm_max_cached_messages", 30)
+        cache_text = f"已开启（最多 {max_cached} 条/人）" if cache_on else "未开启（仅按统计数据生成）"
+        full_blocked_set = {
+            str(u).strip()
+            for u in (getattr(root_cfg, "blocked_users", []) or [])
+            if str(u).strip()
+        }
+        blocked_cnt = len(
+            root_cfg.get_title_blocked_user_ids_for_group(group_id) - full_blocked_set
+        )
+        blocked_text = f"{blocked_cnt} 人已屏蔽头衔" if blocked_cnt > 0 else "暂无"
+
+        prefix = (self._get_wake_prefixes() or ["/"])[0]
+        return (
+            f"⚙️ 本群发言榜独立配置状态\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"• 排行榜主题：{theme_label}（{sources['theme']}）\n"
+            f"• 显示人数：{eff_cfg.rand} 人（{sources['rand']}）\n"
+            f"• 趋势显示：{trend_text}（{trend_src}）\n"
+            f"• 贴表情统计：{reaction_text}（{sources['count_emoji_reactions']}）\n"
+            f"• 头衔风格：{eff_style_label}（{sources['title_style']}）\n"
+            f"• 头衔刷新周期：{period_label}（{sources['llm_refresh_period']}）\n"
+            f"• 消息内容分析：{cache_text}\n"
+            f"• 头衔黑名单：{blocked_text}（可发 {prefix}不想玩头衔 自助退出）\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"💡 本群独立设置指令（参数填「跟随全局」即可恢复默认）：\n"
+            f"• {prefix}设置发言榜主题 手记/极客/晴雪/...\n"
+            f"• {prefix}设置发言榜数量 15\n"
+            f"• {prefix}设置发言榜趋势 开/关/天数(2-30)\n"
+            f"• {prefix}设置发言榜贴表情 开/关\n"
+            f"• {prefix}设置发言榜头衔风格 抽象/文艺/修仙/...\n"
+            f"• {prefix}设置发言榜头衔周期 天/星期/月/增量"
+        )
+
+    @filter.command("发言榜头衔风格", alias={"查看头衔风格", "当前头衔风格", "本群发言榜设置", "发言榜本群设置"})
+    async def show_group_title_style(self, event: AstrMessageEvent):
+        """查看本群当前生效的所有独立设置与头衔风格"""
+        event.should_call_llm(False)
+        group_id = event.get_group_id()
+        if not group_id:
+            yield event.plain_result("无法获取群组信息,请在群聊中使用此命令！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+            return
+
+        umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(str(group_id), "")
+        yield event.plain_result(self._build_group_title_style_status_text(str(group_id), umo))
+        async for result in self._yield_stop_command_event(event):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置发言榜头衔风格", alias={"设置头衔风格"})
+    async def set_group_title_style_cmd(self, event: AstrMessageEvent, style_arg: str = ""):
+        """为当前群组单独设置或重置头衔生成风格"""
+        try:
+            event.should_call_llm(False)
+            group_id = event.get_group_id()
+            if not group_id:
+                yield event.plain_result("无法获取群组信息,请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            group_id_str = str(group_id)
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id_str, "")
+            raw_arg = str(style_arg or "").strip()
+            if not raw_arg and hasattr(event, "message_str") and event.message_str:
+                parts = event.message_str.split(maxsplit=1)
+                if len(parts) > 1:
+                    raw_arg = parts[1].strip()
+
+            if not raw_arg:
+                yield event.plain_result(self._build_group_title_style_status_text(group_id_str, umo))
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            from .utils.llm_analyzer import (
+                TITLE_STYLE_LABELS,
+                normalize_title_style,
+                parse_title_style_input,
+            )
+
+            reset_aliases = {"跟随全局", "全局", "重置", "清除", "取消", "reset", "global", "clear"}
+            if raw_arg.lower() in reset_aliases or raw_arg in reset_aliases:
+                self.plugin_config.set_group_title_style(group_id_str, None, umo)
+                await self._persist_group_title_styles_config()
+                global_key = normalize_title_style(self.plugin_config.llm_title_style)
+                global_label = TITLE_STYLE_LABELS.get(global_key, global_key)
+                yield event.plain_result(
+                    f"✅ 已清除本群独立头衔风格设置，当前恢复跟随全局默认：{global_label}"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            parsed_style = parse_title_style_input(raw_arg)
+            if parsed_style is None or parsed_style == "custom":
+                yield event.plain_result(
+                    "❌ 未识别该头衔风格！\n"
+                    "可用预设：默认（趣味综合）、抽象、文艺、修仙、中二、赛博、打工人\n"
+                    "恢复全局：跟随全局（或 重置）\n"
+                    "（如需为本群单独编写自定义提示词，请在 AstrBot Web 插件配置页的「按群单独设置头衔风格」中配置）"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            self.plugin_config.set_group_title_style(group_id_str, parsed_style, umo)
+            await self._persist_group_title_styles_config()
+            label = TITLE_STYLE_LABELS.get(parsed_style, parsed_style)
+            yield event.plain_result(
+                f"✅ 本群专属头衔风格已设置为：{label}\n"
+                f"下次为本群生成头衔时将自动按新风格刷新！"
+            )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+        except Exception as e:
+            self.logger.error(f"设置本群头衔风格失败: {e}", exc_info=True)
+            yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置发言榜头衔周期", alias={"设置头衔刷新周期", "设置头衔周期"})
+    async def set_llm_refresh_period_cmd(self, event: AstrMessageEvent, period_arg: str = ""):
+        """设置 LLM 头衔自动刷新周期（默认针对当前群独立生效，支持 跟随全局 或 全局 <周期>）"""
+        try:
+            event.should_call_llm(False)
+            raw_arg = str(period_arg or "").strip()
+            if hasattr(event, "message_str") and event.message_str:
+                parts = event.message_str.split(maxsplit=1)
+                if len(parts) > 1:
+                    raw_arg = parts[1].strip()
+
+            from .utils.llm_analyzer import (
+                REFRESH_PERIOD_LABELS,
+                normalize_refresh_period,
+                parse_refresh_period_input,
+            )
+
+            group_id = str(event.get_group_id() or "").strip()
+            umo = (
+                getattr(event, "unified_msg_origin", "")
+                or (self.group_unified_msg_origins.get(group_id, "") if group_id else "")
+            )
+            eff_cfg = (
+                self.plugin_config.resolve_for_group(group_id, umo)
+                if group_id
+                else self.plugin_config
+            )
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+
+            if not raw_arg:
+                curr = normalize_refresh_period(getattr(eff_cfg, "llm_refresh_period", "daily"))
+                curr_label = REFRESH_PERIOD_LABELS.get(curr, curr)
+                src = (
+                    self.plugin_config.get_group_override_sources(group_id, umo).get(
+                        "llm_refresh_period", "跟随全局默认"
+                    )
+                    if group_id
+                    else "全局默认"
+                )
+                yield event.plain_result(
+                    f"🔄 本群当前头衔自动刷新周期：{curr_label}（{src}）\n"
+                    f"可用选项：天（每日）/ 星期（每周）/ 月（每月）/ 增量（仅按发言增量）\n"
+                    f"用法示例：\n"
+                    f"• 单独设置本群：{prefix}设置发言榜头衔周期 星期\n"
+                    f"• 恢复跟随全局：{prefix}设置发言榜头衔周期 跟随全局\n"
+                    f"• 修改全局默认：{prefix}设置发言榜头衔周期 全局 星期"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            reset_aliases = {"跟随全局", "重置", "清除", "取消", "reset", "follow_global"}
+            if group_id and (raw_arg.lower() in reset_aliases or raw_arg in reset_aliases):
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, llm_refresh_period="follow_global"
+                )
+                await self._persist_group_rules_config()
+                global_curr = normalize_refresh_period(getattr(self.plugin_config, "llm_refresh_period", "daily"))
+                global_label = REFRESH_PERIOD_LABELS.get(global_curr, global_curr)
+                yield event.plain_result(
+                    f"✅ 已恢复本群头衔刷新周期为跟随全局默认：{global_label}"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            tokens = raw_arg.split()
+            is_global_target = (not group_id) or (
+                len(tokens) >= 2 and tokens[0] in {"全局", "所有群", "global"}
+            )
+            period_token = " ".join(tokens[1:]).strip() if (len(tokens) >= 2 and tokens[0] in {"全局", "所有群", "global"}) else raw_arg
+
+            parsed = parse_refresh_period_input(period_token)
+            if parsed is None:
+                yield event.plain_result(
+                    "❌ 未识别该刷新周期！可用参数：天（或 每日）、星期（或 周/每周）、月（或 每月）、增量、跟随全局"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            label = REFRESH_PERIOD_LABELS.get(parsed, parsed)
+            if is_global_target:
+                self.plugin_config.llm_refresh_period = parsed
+                await self._persist_group_rules_config(extra_top_keys={"llm_refresh_period": parsed})
+                yield event.plain_result(f"✅ 全局默认头衔自动刷新周期已设置为：{label}")
+            else:
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, llm_refresh_period=parsed
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result(f"✅ 本群专属头衔自动刷新周期已设置为：{label}")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+        except Exception as e:
+            self.logger.error(f"设置头衔刷新周期失败: {e}", exc_info=True)
+            yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置发言榜趋势", alias={"设置排行榜趋势"})
+    async def set_group_rank_trend_cmd(self, event: AstrMessageEvent, trend_arg: str = ""):
+        """为当前群单独设置排行榜趋势开关与总榜趋势统计天数"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("无法获取群组信息,请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            raw_arg = str(trend_arg or "").strip()
+            if hasattr(event, "message_str") and event.message_str:
+                parts = event.message_str.split(maxsplit=1)
+                if len(parts) > 1:
+                    raw_arg = parts[1].strip()
+
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+            eff_cfg = self.plugin_config.resolve_for_group(group_id, umo)
+            if not raw_arg:
+                state_text = f"开启（总榜近 {eff_cfg.rank_trend_days} 天）" if eff_cfg.rank_trend_enabled else "关闭"
+                yield event.plain_result(
+                    f"📈 本群当前排行榜趋势：{state_text}\n"
+                    f"用法：\n"
+                    f"• 开启/关闭本群趋势：{prefix}设置发言榜趋势 开 / 关\n"
+                    f"• 设置本群总榜趋势天数：{prefix}设置发言榜趋势 14\n"
+                    f"• 恢复跟随全局：{prefix}设置发言榜趋势 跟随全局"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            reset_aliases = {"跟随全局", "重置", "清除", "取消", "reset", "follow_global"}
+            if raw_arg.lower() in reset_aliases or raw_arg in reset_aliases:
+                self.plugin_config.upsert_group_rule(
+                    group_id,
+                    unified_msg_origin=umo,
+                    rank_trend_enabled="follow_global",
+                    rank_trend_days=0,
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result("✅ 已恢复本群趋势显示与趋势天数为跟随全局默认！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if raw_arg.isdigit():
+                days = int(raw_arg)
+                if days < 2 or days > 30:
+                    yield event.plain_result("❌ 总榜趋势天数需在 2-30 天之间！")
+                    async for result in self._yield_stop_command_event(event):
+                        yield result
+                    return
+                self.plugin_config.upsert_group_rule(
+                    group_id,
+                    unified_msg_origin=umo,
+                    rank_trend_enabled="true",
+                    rank_trend_days=days,
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result(f"✅ 本群趋势显示已开启，且总榜趋势天数已设为近 {days} 天！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if raw_arg.lower() in self.IMAGE_MODE_ENABLE_ALIASES or raw_arg in {"开启"}:
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, rank_trend_enabled="true"
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result("✅ 本群排行榜趋势显示已单独开启！")
+            elif raw_arg.lower() in self.IMAGE_MODE_DISABLE_ALIASES or raw_arg in {"关闭"}:
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, rank_trend_enabled="false"
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result("✅ 本群排行榜趋势显示已单独关闭！")
+            else:
+                yield event.plain_result("❌ 参数无效！可用：开 / 关 / 2-30（趋势天数）/ 跟随全局")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"设置本群趋势失败: {e}", exc_info=True)
+            yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置发言榜贴表情", alias={"设置贴表情统计"})
+    async def set_group_emoji_reaction_cmd(self, event: AstrMessageEvent, arg: str = ""):
+        """为当前群单独设置是否将贴表情回应计入发言次数"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("无法获取群组信息,请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            raw_arg = str(arg or "").strip()
+            if hasattr(event, "message_str") and event.message_str:
+                parts = event.message_str.split(maxsplit=1)
+                if len(parts) > 1:
+                    raw_arg = parts[1].strip()
+
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+            eff_cfg = self.plugin_config.resolve_for_group(group_id, umo)
+            if not raw_arg:
+                state_text = "计入发言次数" if eff_cfg.count_emoji_reactions else "不计入发言次数"
+                yield event.plain_result(
+                    f"😊 本群当前贴表情消息统计：{state_text}\n"
+                    f"用法：{prefix}设置发言榜贴表情 开 / 关 / 跟随全局"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            reset_aliases = {"跟随全局", "重置", "清除", "取消", "reset", "follow_global"}
+            if raw_arg.lower() in reset_aliases or raw_arg in reset_aliases:
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, count_emoji_reactions="follow_global"
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result("✅ 已恢复本群贴表情统计开关为跟随全局默认！")
+            elif raw_arg.lower() in self.IMAGE_MODE_ENABLE_ALIASES or raw_arg in {"开启", "计入"}:
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, count_emoji_reactions="true"
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result("✅ 本群已单独开启贴表情消息计入发言次数！")
+            elif raw_arg.lower() in self.IMAGE_MODE_DISABLE_ALIASES or raw_arg in {"关闭", "不计入"}:
+                self.plugin_config.upsert_group_rule(
+                    group_id, unified_msg_origin=umo, count_emoji_reactions="false"
+                )
+                await self._persist_group_rules_config()
+                yield event.plain_result("✅ 本群已单独关闭贴表情消息计入发言次数！")
+            else:
+                yield event.plain_result("❌ 参数无效！可用：开 / 关 / 跟随全局")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"设置本群贴表情统计失败: {e}", exc_info=True)
+            yield event.plain_result("设置失败,请稍后重试")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    # ========== QQ 群原专属头衔自动备份/恢复 与 头衔生成黑名单 ==========
+
+    async def _reconcile_qq_title_backups_and_restores(self, wait_seconds: float = 0.0) -> None:
+        """协调 QQ 群原始专属头衔预缓存备份，以及开关关闭/加入头衔黑名单后的自动还原。"""
+        if wait_seconds > 0:
+            await asyncio.sleep(wait_seconds)
+        async with self._qq_title_reconcile_lock:
+            try:
+                backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+                if backup_store is None:
+                    return
+                await backup_store.ensure_loaded()
+
+                sync_on = bool(getattr(self.plugin_config, "llm_sync_qq_title", False))
+
+                # 1) 若关闭了「同步下发头衔到 QQ 群专属头衔」且存在曾被插件修改过的头衔记录，自动恢复回原头衔
+                if not sync_on and backup_store.has_any_plugin_modified():
+                    restored = await restore_qq_group_special_titles(
+                        context=self.context,
+                        backup_store=backup_store,
+                        group_umo_map=self.group_unified_msg_origins,
+                    )
+                    if restored > 0:
+                        self.logger.info(
+                            f"✅ 检测到已关闭 QQ 群专属头衔下发，已自动为 {restored} 名群友恢复原始群专属头衔"
+                        )
+
+                # 2) 若开启状态下有成员被新加入「头衔生成黑名单」，自动恢复这些黑名单成员的原始群头衔并清理缓存头衔
+                if backup_store.has_any_plugin_modified():
+                    for gid in list(backup_store.get_modified_groups()):
+                        newly_blocked = [
+                            uid
+                            for uid, _, _ in backup_store.get_modified_users_in_group(gid)
+                            if self.plugin_config.is_user_title_blocked(uid, gid)
+                        ]
+                        if newly_blocked:
+                            restored_blk = await restore_qq_group_special_titles(
+                                context=self.context,
+                                backup_store=backup_store,
+                                group_id=gid,
+                                user_ids=newly_blocked,
+                                group_umo_map=self.group_unified_msg_origins,
+                            )
+                            for uid in newly_blocked:
+                                await self._clear_user_persisted_llm_title(gid, uid)
+                            if restored_blk > 0:
+                                self.logger.info(
+                                    f"✅ 已自动为群 {gid} 头衔黑名单中的 {restored_blk} 名成员恢复原始群专属头衔"
+                                )
+
+                # 3) 预先缓存备份机器人作为群主的所有 QQ 群原专属头衔（开启下发头衔前即提前备份就绪）
+                clients = resolve_aiocqhttp_clients(context=self.context)
+                if not clients:
+                    return
+
+                candidate_gids: Set[str] = set()
+                for client in clients:
+                    api_obj = getattr(client, "api", None)
+                    call_fn = getattr(api_obj, "call_action", None) or getattr(client, "call_action", None)
+                    if not callable(call_fn):
+                        continue
+                    wsr_map = getattr(client, "_wsr_api_clients", None)
+                    param_candidates = [{}]
+                    if isinstance(wsr_map, dict) and wsr_map:
+                        param_candidates = [
+                            {"self_id": int(str(sid).strip())}
+                            for sid in list(wsr_map.keys())
+                            if str(sid).strip().isdigit()
+                        ] or [{}]
+                    for extra_params in param_candidates:
+                        try:
+                            grp_list = await call_fn("get_group_list", **extra_params)
+                            if isinstance(grp_list, dict) and isinstance(grp_list.get("data"), list):
+                                grp_list = grp_list["data"]
+                            if isinstance(grp_list, list):
+                                for grp in grp_list:
+                                    if isinstance(grp, dict) and grp.get("group_id"):
+                                        candidate_gids.add(str(grp["group_id"]).strip())
+                        except Exception:
+                            continue
+
+                if not candidate_gids:
+                    for key in list(self.group_unified_msg_origins.keys()):
+                        if str(key).strip().isdigit():
+                            candidate_gids.add(str(key).strip())
+
+                backed_groups = 0
+                backed_members = 0
+                for gid in sorted(candidate_gids):
+                    res = await snapshot_qq_group_original_titles(
+                        context=self.context,
+                        group_id=gid,
+                        backup_store=backup_store,
+                        unified_msg_origin=self.group_unified_msg_origins.get(gid, ""),
+                        # 尚未开启同步开关时保持与群主在 QQ 内的最新手动头衔同步；已开启后仅补充新入群未备份成员
+                        overwrite_unmodified=(not sync_on),
+                    )
+                    if res.get("ok") and res.get("updated", 0) > 0:
+                        backed_groups += 1
+                        backed_members += int(res.get("updated", 0))
+
+                if backed_groups > 0:
+                    self.logger.info(
+                        f"✅ 已预先缓存备份 {backed_groups} 个群主群共 {backed_members} 名成员的原始 QQ 群专属头衔"
+                    )
+            except Exception as e:
+                self.logger.debug(f"协调 QQ 群专属头衔备份与恢复跳过: {e}")
+
+    async def _persist_title_blacklist_config(self) -> None:
+        """持久化头衔生成黑名单到插件配置及 AstrBot WebUI 配置。"""
+        config = self.plugin_config
+        self.data_manager.set_plugin_config(config)
+        await self.data_manager.save_config(config)
+        if self.config is not None:
+            try:
+                if hasattr(self.config, "__setitem__"):
+                    self.config["llm_title_blocked_users"] = list(config.llm_title_blocked_users)
+                if hasattr(self.config, "save_config"):
+                    res = self.config.save_config()
+                    if hasattr(res, "__await__"):
+                        await res
+            except Exception as e:
+                self.logger.warning(f"同步保存 AstrBot 头衔生成黑名单失败: {e}")
+
+    async def _clear_user_persisted_llm_title(self, group_id: str, user_id: str) -> bool:
+        """清除指定用户在群统计文件中的持久化 LLM 头衔。"""
+        try:
+            group_data = await self.data_manager.get_group_data(group_id)
+            if not group_data:
+                return False
+            changed = False
+            for u in group_data:
+                if str(u.user_id) == str(user_id):
+                    if u.llm_title or u.llm_title_color or u.display_title:
+                        u.llm_title = None
+                        u.llm_title_color = None
+                        u.display_title = None
+                        u.display_title_color = None
+                        u.llm_title_style = None
+                        u.llm_title_updated_date = None
+                        changed = True
+            if changed:
+                await self.data_manager.save_group_data(group_id, group_data)
+            return changed
+        except Exception as e:
+            self.logger.debug(f"清理用户 {user_id} 持久化头衔失败: {e}")
+            return False
+
+    @staticmethod
+    def _is_event_admin(event: AstrMessageEvent) -> bool:
+        is_admin_fn = getattr(event, "is_admin", None)
+        if callable(is_admin_fn):
+            try:
+                return bool(is_admin_fn())
+            except Exception:
+                pass
+        return str(getattr(event, "role", "")).lower() == "admin"
+
+    @staticmethod
+    def _parse_title_blacklist_target(
+        event: AstrMessageEvent,
+        raw_arg: str = "",
+    ) -> tuple[str, bool, bool]:
+        """解析头衔黑名单指令目标，返回 ``(target_uid, is_global_scope, is_self)``。"""
+        sender_id = str(event.get_sender_id() or "").strip()
+        text = str(raw_arg or "").strip()
+        if not text and hasattr(event, "message_str") and event.message_str:
+            parts = event.message_str.split(maxsplit=1)
+            if len(parts) > 1:
+                text = parts[1].strip()
+
+        is_global = False
+        tokens = text.split()
+        filtered_tokens = []
+        for tok in tokens:
+            if tok.lower() in {"全局", "所有群", "global", "all"}:
+                is_global = True
+            else:
+                filtered_tokens.append(tok)
+        rem_text = " ".join(filtered_tokens).strip()
+
+        target_uid = ""
+        # 1) 优先从消息链提取 @ 目标
+        msg_obj = getattr(event, "message_obj", None)
+        msg_chain = getattr(msg_obj, "message", None) or []
+        for comp in msg_chain:
+            qq_val = getattr(comp, "qq", None)
+            if qq_val is not None and str(qq_val).strip() and str(qq_val).strip().lower() != "all":
+                target_uid = str(qq_val).strip()
+                break
+
+        # 2) 从文本提取 QQ 号 / 用户 ID
+        if not target_uid and rem_text:
+            m = re.search(r'qq="?(\d+)"?', rem_text)
+            if m:
+                target_uid = m.group(1)
+            else:
+                cleaned = rem_text.replace("@", "").strip()
+                if cleaned:
+                    target_uid = cleaned
+
+        if not target_uid:
+            target_uid = sender_id
+        return target_uid, is_global, (target_uid == sender_id)
+
+    @filter.command("屏蔽头衔", alias={"不想玩头衔", "关闭我的头衔", "退出头衔"})
+    async def opt_out_llm_title_cmd(self, event: AstrMessageEvent, target_arg: str = ""):
+        """群友自助退出头衔生成与下发（管理员亦可 @他人 代为加入头衔黑名单）"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            target_uid, is_global, is_self = self._parse_title_blacklist_target(event, target_arg)
+            if not target_uid:
+                yield event.plain_result("无法识别目标用户！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if not is_self and not self._is_event_admin(event):
+                prefix = (self._get_wake_prefixes() or ["/"])[0]
+                yield event.plain_result(
+                    f"❌ 仅管理员可将其他群友加入头衔黑名单！\n"
+                    f"💡 若你想关闭自己的头衔，直接发送「{prefix}不想玩头衔」即可。"
+                )
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            scope_gid = "" if is_global else group_id
+            self.plugin_config.add_title_blocked_user(target_uid, scope_gid)
+            await self._persist_title_blacklist_config()
+            await self._clear_user_persisted_llm_title(group_id, target_uid)
+
+            # 若该成员此前已被插件下发过 QQ 群专属头衔，立即为其恢复备份的原头衔
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+            restored = 0
+            if backup_store is not None:
+                restored = await restore_qq_group_special_titles(
+                    context=self.context,
+                    backup_store=backup_store,
+                    group_id=None if is_global else group_id,
+                    user_ids=[target_uid],
+                    unified_msg_origin="" if is_global else umo,
+                    group_umo_map=self.group_unified_msg_origins,
+                    event=None if is_global else event,
+                )
+
+            prefix = (self._get_wake_prefixes() or ["/"])[0]
+            scope_label = "所有群聊" if is_global else "本群"
+            restore_note = "，并已恢复原有 QQ 群专属头衔" if restored > 0 else ""
+            if is_self:
+                yield event.plain_result(
+                    f"✅ 已为你屏蔽{scope_label}的发言榜头衔生成与下发（不影响正常发言统计与排行）{restore_note}。\n"
+                    f"💡 随时发送「{prefix}开启我的头衔」即可重新参与！"
+                )
+            else:
+                yield event.plain_result(
+                    f"✅ 已将用户 {target_uid} 加入{scope_label}头衔生成黑名单{restore_note}！"
+                )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"加入头衔黑名单失败: {e}", exc_info=True)
+            yield event.plain_result("操作失败，请稍后重试！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.command("取消屏蔽头衔", alias={"开启我的头衔", "参与头衔", "恢复我的头衔"})
+    async def opt_in_llm_title_cmd(self, event: AstrMessageEvent, target_arg: str = ""):
+        """群友自助重新开启头衔生成（管理员亦可 @他人 移出头衔黑名单）"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            target_uid, _, is_self = self._parse_title_blacklist_target(event, target_arg)
+            if not target_uid:
+                yield event.plain_result("无法识别目标用户！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            if not is_self and not self._is_event_admin(event):
+                yield event.plain_result("❌ 仅管理员可将其他群友移出头衔黑名单！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            removed = self.plugin_config.remove_title_blocked_user(
+                target_uid, group_id, remove_global=True
+            )
+            if removed:
+                await self._persist_title_blacklist_config()
+
+            if is_self:
+                if removed:
+                    yield event.plain_result("✅ 已为你重新开启发言榜头衔功能，下次刷新头衔时将自动为你生成！")
+                else:
+                    yield event.plain_result("💡 你当前不在头衔黑名单中，无需重复开启。")
+            else:
+                if removed:
+                    yield event.plain_result(f"✅ 已将用户 {target_uid} 移出头衔生成黑名单！")
+                else:
+                    yield event.plain_result(f"💡 用户 {target_uid} 当前不在头衔生成黑名单中。")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"移出头衔黑名单失败: {e}", exc_info=True)
+            yield event.plain_result("操作失败，请稍后重试！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.command("头衔黑名单", alias={"查看头衔黑名单"})
+    async def show_title_blacklist_cmd(self, event: AstrMessageEvent):
+        """查看本群当前生效的头衔生成黑名单"""
+        event.should_call_llm(False)
+        group_id = str(event.get_group_id() or "").strip()
+        if not group_id:
+            yield event.plain_result("请在群聊中使用此命令！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+            return
+
+        group_data = await self.data_manager.get_group_data(group_id) or []
+        nick_map = {str(u.user_id): u.nickname for u in group_data}
+        group_scoped: list[str] = []
+        global_scoped: list[str] = []
+        for entry in self.plugin_config.llm_title_blocked_users:
+            scope_grp, uid = self.plugin_config._split_scoped_title_block_entry(entry)
+            if not uid:
+                continue
+            disp = f"{nick_map[uid]} ({uid})" if uid in nick_map else uid
+            if not scope_grp:
+                global_scoped.append(disp)
+            elif self.plugin_config.is_user_title_blocked(uid, group_id):
+                group_scoped.append(disp)
+
+        prefix = (self._get_wake_prefixes() or ["/"])[0]
+        lines = ["🚫 本群头衔生成黑名单（不影响正常发言统计与上榜）", "━━━━━━━━━━━━━━"]
+        if not group_scoped and not global_scoped:
+            lines.append("• 当前暂无成员屏蔽头衔功能")
+        else:
+            if group_scoped:
+                lines.append("• 本群屏蔽：" + "、".join(group_scoped))
+            if global_scoped:
+                lines.append("• 全局屏蔽：" + "、".join(global_scoped))
+        lines.extend([
+            "━━━━━━━━━━━━━━",
+            f"💡 群友自助退出：{prefix}不想玩头衔  |  重新参与：{prefix}开启我的头衔",
+            f"💡 管理员管理：{prefix}屏蔽头衔 @某人  |  {prefix}取消屏蔽头衔 @某人",
+        ])
+        yield event.plain_result("\n".join(lines))
+        async for result in self._yield_stop_command_event(event):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("备份群头衔", alias={"备份专属头衔"})
+    async def manual_backup_qq_titles_cmd(self, event: AstrMessageEvent):
+        """手动备份本群所有未被插件覆盖成员的原始 QQ 群专属头衔"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            res = await snapshot_qq_group_original_titles(
+                context=self.context,
+                group_id=group_id,
+                backup_store=backup_store,
+                unified_msg_origin=umo,
+                event=event,
+                overwrite_unmodified=True,
+            )
+            if not res.get("ok"):
+                reason = res.get("reason", "")
+                if reason in {"admin", "member"}:
+                    yield event.plain_result(
+                        f"⚠️ 备份跳过：机器人在本群身份为「{reason}」（仅机器人为 QQ 群主时才可管理与备份恢复专属头衔）。"
+                    )
+                else:
+                    yield event.plain_result("⚠️ 当前平台不支持 QQ 群专属头衔管理，或机器人非群主。")
+            else:
+                summary = backup_store.get_group_backup_summary(group_id)
+                yield event.plain_result(
+                    f"✅ 本群原始 QQ 群专属头衔备份完成！\n"
+                    f"• 已缓存成员：{summary['total_backed_up']} 人（其中原有专属头衔 {summary['with_nonempty_original']} 人）\n"
+                    f"• 当前正使用插件头衔：{summary['currently_plugin_modified']} 人（受写保护，原头衔不会被覆盖）"
+                )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"手动备份群头衔失败: {e}", exc_info=True)
+            yield event.plain_result("备份失败，请稍后重试！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("恢复群头衔", alias={"恢复原头衔", "还原群头衔"})
+    async def manual_restore_qq_titles_cmd(self, event: AstrMessageEvent):
+        """将本群被插件修改过的 QQ 群专属头衔一键恢复为备份的原头衔"""
+        try:
+            event.should_call_llm(False)
+            group_id = str(event.get_group_id() or "").strip()
+            if not group_id:
+                yield event.plain_result("请在群聊中使用此命令！")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            backup_store = getattr(self.data_manager, "qq_title_backup_store", None)
+            await backup_store.ensure_loaded()
+            pending = backup_store.get_modified_users_in_group(group_id)
+            if not pending:
+                yield event.plain_result("💡 本群当前没有需要恢复的插件下发头衔记录。")
+                async for result in self._yield_stop_command_event(event):
+                    yield result
+                return
+
+            umo = getattr(event, "unified_msg_origin", "") or self.group_unified_msg_origins.get(group_id, "")
+            restored = await restore_qq_group_special_titles(
+                context=self.context,
+                backup_store=backup_store,
+                group_id=group_id,
+                unified_msg_origin=umo,
+                group_umo_map=self.group_unified_msg_origins,
+                event=event,
+            )
+            if restored > 0:
+                yield event.plain_result(
+                    f"✅ 已成功为本群 {restored}/{len(pending)} 名成员恢复原始 QQ 群专属头衔！"
+                )
+            else:
+                yield event.plain_result(
+                    "⚠️ 恢复未成功，请确认机器人在本群仍为 QQ 群主身份且连接正常。"
+                )
+            async for result in self._yield_stop_command_event(event):
+                yield result
+        except Exception as e:
+            self.logger.error(f"手动恢复群头衔失败: {e}", exc_info=True)
+            yield event.plain_result("恢复失败，请稍后重试！")
+            async for result in self._yield_stop_command_event(event):
+                yield result
     
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("清除发言榜单")
@@ -1231,17 +2450,36 @@ class MessageStatsPlugin(Star):
             ]
             
             # 添加目标群组信息
+            enabled_push_tasks = [
+                t
+                for t in getattr(config, "timer_tasks", [])
+                if getattr(t, "enabled", False) and getattr(t, "push_enabled", True)
+            ]
+            has_all_groups_task = any(t.is_all_groups_rule() for t in enabled_push_tasks)
+            if has_all_groups_task:
+                known_count = len(
+                    {
+                        k
+                        for k, v in self.group_unified_msg_origins.items()
+                        if ":" not in str(k) and ":group" in str(v).lower()
+                    }
+                )
+                status_lines.append(
+                    f"┌─ 🌐 全部群聊统一推送（已自动检测 {known_count} 个群聊会话） ✅"
+                )
             if config.timer_target_groups:
-                for i, group_id in enumerate(config.timer_target_groups, 1):
-                    origin_status = "✅" if str(group_id) in self.group_unified_msg_origins else "❌"
-                    status_lines.append(f"┌─ {i}. {group_id} {origin_status}")
-                
-                # 添加unified_msg_origin说明
-                status_lines.append("└─ 💡 unified_msg_origin状态: ✅已收集/❌未收集")
-                status_lines.append("   (❌状态需在群组发送消息收集)")
-            else:
+                for i, raw_group in enumerate(config.timer_target_groups, 1):
+                    raw_str = str(raw_group).strip()
+                    gid = raw_str.rsplit(":", 1)[-1] if ":" in raw_str else raw_str
+                    gname = self._web_group_name_cache.get(gid, "")
+                    origin_ok = (raw_str in self.group_unified_msg_origins) or (gid in self.group_unified_msg_origins) or (":" in raw_str)
+                    origin_status = "✅" if origin_ok else "❌"
+                    disp = f"{gname} ({gid})" if gname and gname != gid else raw_str
+                    status_lines.append(f"┌─ {i}. {disp} {origin_status}")
+                status_lines.append("└─ 💡 会话标识状态: ✅已就绪/❌待收集")
+            elif not has_all_groups_task:
                 status_lines.append("┌─ ⚠️ 未设置任何目标群组")
-                status_lines.append("└─ 💡 使用 #设置定时群组 添加群组")
+                status_lines.append("└─ 💡 可在插件配置页直接勾选已存在群聊（或开启应用到全部群聊）")
             
             # 添加定时任务状态
             if self.timer_manager:
@@ -1265,6 +2503,16 @@ class MessageStatsPlugin(Star):
         self.plugin_config = config
         await self.data_manager.save_config(config)
         self.data_manager.set_plugin_config(config)
+        if self.config is not None:
+            try:
+                if hasattr(self.config, "__setitem__"):
+                    self.config["timer_tasks"] = [t.to_dict() for t in config.timer_tasks]
+                if hasattr(self.config, "save_config"):
+                    res = self.config.save_config()
+                    if hasattr(res, "__await__"):
+                        await res
+            except Exception as e:
+                self.logger.warning(f"同步保存 AstrBot 定时配置失败: {e}")
         if self.timer_manager:
             success = await self.timer_manager.update_config(config, self.group_unified_msg_origins, force_restart=True)
             if not success:
@@ -1290,9 +2538,14 @@ class MessageStatsPlugin(Star):
             
             # 使用当前转换的配置而不是从文件读取
             config = self.plugin_config
-            
-            if not config.timer_target_groups:
-                yield event.plain_result("未设置目标群组，请先使用 #设置定时群组 设置目标群组！")
+            has_any_push_target = bool(config.timer_target_groups) or any(
+                getattr(t, "enabled", False)
+                and getattr(t, "push_enabled", True)
+                and (t.is_all_groups_rule() or bool(t.target_groups))
+                for t in getattr(config, "timer_tasks", [])
+            )
+            if not has_any_push_target:
+                yield event.plain_result("未设置目标群组，请先在插件配置页选择目标群聊（或开启应用到全部群聊），或使用 #设置发言榜定时群组！")
                 return
             
             # 执行手动推送

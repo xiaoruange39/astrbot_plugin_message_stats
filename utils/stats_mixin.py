@@ -1,6 +1,8 @@
 """消息记录、群信息缓存、昵称解析和里程碑能力。"""
 
 import re
+import sqlite3
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import orjson
@@ -13,7 +15,7 @@ from .exception_handlers import (
     data_operation_handler,
     exception_handler,
 )
-from .models import GroupInfo, UserData
+from .models import GroupInfo, GroupTitleStyleConfig, UserData
 from .platform_helper import PlatformHelper
 from .qq_official_helper import fetch_official_group_name, is_official_platform, resolve_official_nickname
 from .validators import Validators
@@ -24,13 +26,123 @@ class StatsMixin:
     """消息记录、群信息缓存、昵称解析和里程碑能力。"""
 
     def _init_blocked_sets(self):
-        """初始化屏蔽用户/群聊的 set 缓存"""
+        """初始化屏蔽用户/群聊的 set 缓存（支持纯群号与 UMO 选择器格式）"""
         if self.plugin_config:
-            self._blocked_user_set: Set[str] = set(str(uid) for uid in getattr(self.plugin_config, 'blocked_users', []))
-            self._blocked_group_set: Set[str] = set(str(gid) for gid in getattr(self.plugin_config, 'blocked_groups', []))
+            self._blocked_user_set: Set[str] = {
+                str(uid).strip()
+                for uid in getattr(self.plugin_config, 'blocked_users', [])
+                if str(uid).strip()
+            }
+            blocked_groups: Set[str] = set()
+            for gid in getattr(self.plugin_config, 'blocked_groups', []):
+                blocked_groups |= GroupTitleStyleConfig.extract_group_match_keys(gid)
+            self._blocked_group_set: Set[str] = blocked_groups
         else:
             self._blocked_user_set: Set[str] = set()
             self._blocked_group_set: Set[str] = set()
+
+    def _preload_known_groups_from_astrbot_db(self) -> int:
+        """从 AstrBot 核心数据库（data_v4.db）与配置项中自动预加载已存在的群聊 UMO 与群名称。
+
+        免除用户在定时推送与群组配置中手动抄写群号或等待群内有人发言才能收集 UMO 的麻烦。
+        """
+        discovered = 0
+        try:
+            # 1) 先从插件已保存的统一规则 target_groups 中提取任何带 : 的群聊 UMO
+            if self.plugin_config and getattr(self.plugin_config, "timer_tasks", None):
+                for task in self.plugin_config.timer_tasks:
+                    for raw_target in getattr(task, "target_groups", []) or []:
+                        umo_text = str(raw_target or "").strip()
+                        if ":" in umo_text:
+                            parts = umo_text.split(":")
+                            if len(parts) >= 3 and "friend" not in parts[1].lower() and "private" not in parts[1].lower():
+                                gid = parts[-1].strip()
+                                if gid and gid not in self.group_unified_msg_origins:
+                                    self.group_unified_msg_origins[gid] = umo_text
+                                    self.group_unified_msg_origins[umo_text] = umo_text
+                                    self._umo_dirty = True
+                                    discovered += 1
+
+            # 2) 从 AstrBot 核心 SQLite 数据库只读加载 umo_aliases 与 umo_senders
+            candidates = []
+            if hasattr(self, "data_manager") and getattr(self.data_manager, "data_dir", None):
+                plugin_data_dir = Path(self.data_manager.data_dir)
+                candidates.append(plugin_data_dir.parent.parent / "data_v4.db")
+            candidates.extend([Path("data/data_v4.db"), Path("/AstrBot/data/data_v4.db")])
+
+            db_path = None
+            for cand in candidates:
+                try:
+                    if cand.is_file():
+                        db_path = cand.resolve()
+                        break
+                except OSError:
+                    continue
+
+            if not db_path:
+                return discovered
+
+            uri = f"file:{db_path.as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "umo_aliases" in tables:
+                    rows = conn.execute(
+                        "SELECT umo, user_alias, auto_name FROM umo_aliases"
+                    ).fetchall()
+                    for umo_raw, user_alias, auto_name in rows:
+                        umo_str = str(umo_raw or "").strip()
+                        if ":" not in umo_str:
+                            continue
+                        parts = umo_str.split(":")
+                        if len(parts) < 3 or "group" not in parts[1].lower():
+                            continue
+                        gid = parts[-1].strip()
+                        if not gid:
+                            continue
+                        if gid not in self.group_unified_msg_origins:
+                            self.group_unified_msg_origins[gid] = umo_str
+                            self.group_unified_msg_origins[umo_str] = umo_str
+                            self._umo_dirty = True
+                            discovered += 1
+                        alias_name = str(user_alias or auto_name or "").strip()
+                        if alias_name and not is_placeholder_group_name(alias_name, gid):
+                            if not self._web_group_name_cache.get(gid):
+                                self._web_group_name_cache[gid] = alias_name
+                                self._group_names_dirty = True
+
+                if "umo_senders" in tables:
+                    rows = conn.execute(
+                        "SELECT DISTINCT umo FROM umo_senders WHERE umo LIKE '%:GroupMessage:%' OR umo LIKE '%:group:%'"
+                    ).fetchall()
+                    for (umo_raw,) in rows:
+                        umo_str = str(umo_raw or "").strip()
+                        if ":" not in umo_str:
+                            continue
+                        parts = umo_str.split(":")
+                        if len(parts) < 3 or "group" not in parts[1].lower():
+                            continue
+                        gid = parts[-1].strip()
+                        if gid and gid not in self.group_unified_msg_origins:
+                            self.group_unified_msg_origins[gid] = umo_str
+                            self.group_unified_msg_origins[umo_str] = umo_str
+                            self._umo_dirty = True
+                            discovered += 1
+            finally:
+                conn.close()
+
+            if discovered > 0:
+                self.logger.info(
+                    f"已从 AstrBot 会话库自动检测并预加载 {discovered} 个群聊 UMO"
+                )
+        except Exception as e:
+            self.logger.debug(f"预加载 AstrBot 群组会话列表跳过: {e}")
+        return discovered
 
     def _load_unified_msg_origins(self):
         """从文件加载持久化的 unified_msg_origin 映射表"""
@@ -127,11 +239,15 @@ class StatsMixin:
                         # timer_target_groups 可能存储的是：
                         #   1. 群组ID（如 -1003715592711 或 1081839722）
                         #   2. unified_msg_origin 字符串（如 Amy:GroupMessage:1081839722）
-                        is_target_group = False
-                        for target_id in self.plugin_config.timer_target_groups:
-                            if group_id_str == target_id or unified_msg_origin == target_id:
-                                is_target_group = True
-                                break
+                        is_target_group = any(
+                            group_id_str == target_id or unified_msg_origin == target_id
+                            for target_id in self.plugin_config.timer_target_groups
+                        ) or any(
+                            getattr(t, "enabled", False)
+                            and getattr(t, "push_enabled", True)
+                            and t.matches_group(group_id_str, unified_msg_origin)
+                            for t in getattr(self.plugin_config, "timer_tasks", [])
+                        )
 
                         if self.plugin_config.timer_enabled and is_target_group:
                             self.logger.info(f"检测到目标群组 {group_id} 的 unified_msg_origin 已更新，刷新定时推送目标映射...")
@@ -304,6 +420,8 @@ class StatsMixin:
         self, group_id: str, user_id: str, nickname: str,
         group_name: Optional[str] = None, avatar_url: Optional[str] = None,
         is_sticker: bool = False, *, fallback_avatar_url: Optional[str] = None,
+        message_text: Optional[str] = None,
+        sticker_items: Optional[List[Dict[str, Any]]] = None,
     ):
         """记录消息统计
 
@@ -346,6 +464,8 @@ class StatsMixin:
             await self._process_message_stats(
                 group_id, user_id, nickname, group_name, avatar_url, is_sticker,
                 fallback_avatar_url=fallback_avatar_url,
+                message_text=message_text,
+                sticker_items=sticker_items,
             )
 
         except Exception as e:
@@ -380,6 +500,8 @@ class StatsMixin:
         self, group_id: str, user_id: str, nickname: str,
         group_name: Optional[str] = None, avatar_url: Optional[str] = None,
         is_sticker: bool = False, *, fallback_avatar_url: Optional[str] = None,
+        message_text: Optional[str] = None,
+        sticker_items: Optional[List[Dict[str, Any]]] = None,
     ):
         """处理消息统计和记录
 
@@ -409,6 +531,27 @@ class StatsMixin:
         if success:
             if self.plugin_config.detailed_logging_enabled:
                 self.logger.info(f"记录消息统计: {nickname}")
+
+            # 若开启了消息内容缓存开关，将纯文本发言写入环形缓存（用于后续生成头衔）
+            if (
+                message_text
+                and getattr(self.plugin_config, "llm_cache_message_content", False)
+                and hasattr(self.data_manager, "append_user_message_content")
+            ):
+                max_cached = getattr(self.plugin_config, "llm_max_cached_messages", 30)
+                await self.data_manager.append_user_message_content(
+                    group_id=group_id,
+                    user_id=user_id,
+                    text=message_text,
+                    max_messages=max_cached,
+                )
+
+            # 记录群内热门表情包频次并在后台缓存轻量缩略图（供手记贴纸主题背景拼贴使用）
+            if sticker_items and hasattr(self.data_manager, "record_group_stickers"):
+                await self.data_manager.record_group_stickers(
+                    group_id=group_id,
+                    sticker_items=sticker_items,
+                )
 
             # 发言里程碑检测（使用update_user_message返回的message_count，无需额外查询）
             await self._check_milestone(group_id, user_id, nickname, message_count)
@@ -626,10 +769,17 @@ class StatsMixin:
         """检查用户是否在屏蔽列表中（使用 set 缓存，O(1) 查询）"""
         return str(user_id) in self._blocked_user_set
 
-    def _is_blocked_group(self, group_id: str) -> bool:
-        """检查群聊是否在屏蔽列表中（使用 set 缓存，O(1) 查询）"""
+    def _is_blocked_group(self, group_id: str, unified_msg_origin: str = "") -> bool:
+        """检查群聊是否在屏蔽列表中（兼容纯群号与 UMO 格式，O(1) 查询）"""
+        if not self._blocked_group_set:
+            return False
         group_id_str = normalize_group_id(group_id)
         if group_id_str in self._blocked_group_set:
+            return True
+        query_keys = GroupTitleStyleConfig.extract_group_match_keys(
+            group_id_str
+        ) | GroupTitleStyleConfig.extract_group_match_keys(unified_msg_origin)
+        if query_keys & self._blocked_group_set:
             return True
         numeric_group_id = extract_numeric_group_id(group_id_str)
         return bool(numeric_group_id and numeric_group_id in self._blocked_group_set)

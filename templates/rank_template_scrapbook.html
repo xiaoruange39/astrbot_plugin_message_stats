@@ -1,0 +1,282 @@
+{% extends 'scrapbook_base.html' %}
+{% block title %}{{ title }}{% endblock %}
+{% block styles %}
+    .container {
+        position: relative;
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 4px 4px 6px;
+    }
+    /* 笔记本页眉栏（横线印刷在纸面底层，手写标题字迹浮于贴纸之上） */
+    .notebook-head {
+        position: relative;
+        padding: 22px 32px 14px 106px;
+        border-bottom: 3px double var(--header-rule);
+    }
+    .stationery-meta,
+    .title-row {
+        position: relative;
+        z-index: 3;
+    }
+    .stationery-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 15px;
+        color: var(--muted);
+        letter-spacing: 0.04em;
+        margin-bottom: 6px;
+    }
+    .stationery-meta span {
+        border-bottom: 1px solid var(--ruled-line);
+        padding-bottom: 1px;
+    }
+    .title-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+    }
+    .journal-title {
+        display: inline-block;
+        position: relative;
+        font-size: 37px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        line-height: 1.18;
+    }
+    .journal-title::after {
+        content: '';
+        position: absolute;
+        left: -4px;
+        right: -6px;
+        bottom: 3px;
+        height: 14px;
+        background: var(--highlight);
+        clip-path: polygon(4px 0%, 100% 6%, calc(100% - 4px) 100%, 0% 94%);
+        z-index: -1;
+        transform: rotate(-0.7deg);
+    }
+    .journal-sub {
+        font-size: 18.5px;
+        color: var(--muted);
+    }
+    .journal-sub b {
+        color: var(--coral);
+        font-size: 24px;
+        padding: 0 3px;
+    }
+
+    /* 笔记本横线书写区：每条横线间距严格 50px，每人占一行，像亲手写在笔记本横线上一样 */
+    .ruled-sheet {
+        position: relative;
+        background-image: repeating-linear-gradient(
+            to bottom,
+            transparent 0px,
+            transparent 49px,
+            var(--ruled-line) 49px,
+            var(--ruled-line) 50px
+        );
+        padding-bottom: 50px;
+    }
+    .ink-list {
+        position: relative;
+        z-index: 3;
+        display: flex;
+        flex-direction: column;
+    }
+    .ink-row {
+        height: 50px;
+        display: flex;
+        align-items: center;
+        padding-top: 4px;
+    }
+    .ink-row.separator {
+        border-top: 2px dashed var(--header-rule);
+    }
+    /* 竖红线左侧：手写行号区 */
+    .margin-rank {
+        width: 90px;
+        padding-left: 34px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        font-size: 20px;
+        color: var(--muted);
+    }
+    .rank-circle {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 34px;
+        height: 34px;
+        font-size: 22px;
+    }
+    .rank-circle svg {
+        position: absolute;
+        inset: -2px;
+        width: 38px;
+        height: 38px;
+        pointer-events: none;
+    }
+    .rank-c1 { color: var(--coral); }
+    .rank-c2 { color: var(--honey); }
+    .rank-c3 { color: var(--mint); }
+
+    /* 竖红线右侧：单行手写内容（头像小贴画 + 钢笔名字 + 荧光笔涂抹头衔 + 虚线引导 + 句数） */
+    .line-content {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 0 30px 0 14px;
+    }
+    .mini-avatar {
+        width: 33px;
+        height: 33px;
+        border-radius: 50%;
+        border: 2px solid var(--paper);
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.16);
+        object-fit: cover;
+        flex-shrink: 0;
+    }
+    .ink-row:nth-child(odd) .mini-avatar { transform: rotate(-3deg); }
+    .ink-row:nth-child(even) .mini-avatar { transform: rotate(3deg); }
+
+    .member-name {
+        font-size: 22.5px;
+        color: var(--ink);
+        letter-spacing: 0.01em;
+    }
+    /* 当前用户：像用暖色荧光笔在名字下方划过 + 钢笔批注“←我” */
+    .ink-row.me .member-name {
+        background: linear-gradient(transparent 54%, var(--highlight-me) 54%, var(--highlight-me) 92%, transparent 92%);
+        padding: 0 4px;
+    }
+    .me-note {
+        font-size: 16.5px;
+        color: var(--coral);
+        transform: rotate(-4deg);
+        flex-shrink: 0;
+    }
+    .pen-leader {
+        flex: 1;
+        min-width: 12px;
+    }
+    .count-ink {
+        flex-shrink: 0;
+        font-size: 24px;
+        color: var(--ink);
+        letter-spacing: 0.01em;
+    }
+    .ink-row.top-1 .count-ink {
+        color: var(--coral);
+        text-decoration: underline wavy rgba(216, 75, 53, 0.48);
+        text-underline-offset: 4px;
+    }
+    .ink-row.top-2 .count-ink { color: var(--honey); }
+    .ink-row.top-3 .count-ink { color: var(--mint); }
+    .count-ink small {
+        font-size: 16.5px;
+        color: var(--muted);
+        margin-left: 2px;
+    }
+
+    /* 最后一行横线上的落款笔记：左侧插件署名，右侧记录时间 */
+    .notebook-foot {
+        position: absolute;
+        left: 106px;
+        right: 30px;
+        bottom: 0;
+        height: 50px;
+        z-index: 3;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 15px;
+        color: var(--muted);
+    }
+{% endblock %}
+{% block body %}
+    {% set period, sep, heading = title.partition(']') %}
+    <div class="container">
+        <div class="book-shell">
+            <div class="book-cover-back" aria-hidden="true"></div>
+            <div class="page-stack-right" aria-hidden="true"></div>
+            <div class="page-stack-bottom" aria-hidden="true"></div>
+            {{ render_wire_o_spine() }}
+
+            <div class="notebook">
+                <!-- 贴在纸面上的普通纸质表情包贴纸（直接对原图做手工感梯形/缺角/少量规整裁剪，无任何外围边框或材质装饰） -->
+                <div class="sticker-layer" aria-hidden="true">
+                    {% for st in bg_stickers %}
+                    <div class="sticker-scrap" style="{{ st.pos_style }} --st-size:{{ st.size }}px; transform: rotate({{ st.rotate }}deg);">
+                        <img class="cut-{{ st.cut_shape | default('trapezoid-a') }}" src="{{ st.data_uri }}" alt="">
+                    </div>
+                    {% endfor %}
+
+                    {% if bg_stickers | length < 2 %}
+                    <svg class="doodle-scrap" style="top: 96px; right: 56px; width: 78px; height: 78px; transform: rotate(13deg);" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="32" cy="32" r="15" fill="#ffe47a55"/>
+                        <path d="M32 6v7M32 51v7M6 32h7M51 32h7M14 14l5 5M45 45l5 5M50 14l-5 5M19 45l-5 5"/>
+                        <path d="M26 30c1-2 3-2 4 0M35 30c1-2 3-2 4 0M27 37c3 3 7 3 10 0"/>
+                    </svg>
+                    <svg class="doodle-scrap" style="bottom: 58px; right: 120px; width: 68px; height: 68px; color: var(--mint); transform: rotate(-14deg);" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path fill="#4fd1be33" d="M32 9l6.5 13.5L53 24.6l-10.5 10.2 2.5 14.4L32 42.4 19 49.2l2.5-14.4L11 24.6l14.5-2.1Z"/>
+                    </svg>
+                    {% endif %}
+                </div>
+
+                <header class="notebook-head">
+                    <div class="stationery-meta pen-ink">
+                        <span>DATE // {{ period.lstrip('[') if sep else current_time[:10] }}</span>
+                        <span class="clip" style="max-width: 350px;">NOTEBOOK // {{ group_name }}</span>
+                    </div>
+                    <div class="title-row">
+                        <h1 class="journal-title pen-ink">{{ heading if sep else title }}</h1>
+                        <div class="journal-sub pen-ink ink-halo">共记下 <b>{{ total_messages }}</b> 句发言</div>
+                    </div>
+                </header>
+
+                <section class="ruled-sheet">
+                    <main class="ink-list">
+                        {% for item in user_items %}
+                        <div class="ink-row{% if item.rank <= 3 %} top-{{ item.rank }}{% endif %}{% if item.is_current_user %} me{% endif %}{% if item.is_separator %} separator{% endif %}">
+                            <div class="margin-rank pen-ink ink-halo">
+                                {% if item.rank <= 3 %}
+                                <span class="rank-circle rank-c{{ item.rank }}">
+                                    {{ item.rank }}
+                                    <svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                                        <path d="M21 4C31 4 36 11 35 21C34 31 26 36 17 35C8 34 4 27 5 18C6 9 14 5 25 7"/>
+                                    </svg>
+                                </span>
+                                {% else %}
+                                {{ '%02d'|format(item.rank) }}
+                                {% endif %}
+                            </div>
+
+                            <div class="line-content">
+                                <img class="mini-avatar" src="{{ item.avatar_url }}" alt="">
+                                <span class="member-name pen-ink ink-halo clip">{{ item.nickname }}</span>
+                                {% if item.is_current_user %}<span class="me-note pen-ink ink-halo">←我</span>{% endif %}
+                                {{ render_hand_title(item.title, item.title_color) }}
+                                <span class="pen-leader"></span>
+                                <span class="count-ink pen-ink ink-halo">{{ item.total }}<small>句</small></span>
+                            </div>
+                        </div>
+                        {% endfor %}
+                    </main>
+
+                    <footer class="notebook-foot pen-ink ink-halo">
+                        <span>✎ 由 AstrBot 群发言统计插件生成</span>
+                        <span>记录于 {{ current_time }}</span>
+                    </footer>
+                </section>
+            </div>
+        </div>
+    </div>
+{% endblock %}

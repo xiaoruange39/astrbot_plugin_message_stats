@@ -19,6 +19,9 @@ from collections import defaultdict
 
 from .models import UserData, PluginConfig, MessageDate
 from .data_stores import GroupDataStore, ConfigManager, PluginCache
+from .message_content_store import MessageContentStore
+from .sticker_stats_store import StickerStatsStore
+from .qq_title_helper import QQTitleBackupStore
 from .exception_handlers import safe_data_operation, safe_file_operation, safe_cache_operation, safe_config_operation, safe_calculation
 from .group_id_utils import is_valid_group_id, is_valid_user_id, normalize_group_id, normalize_user_id
 
@@ -59,6 +62,8 @@ class DataManager:
         
         # 初始化各个组件
         self.groups_dir = self.data_dir / "groups"
+        self.message_contents_dir = self.data_dir / "message_contents"
+        self.stickers_dir = self.data_dir / "stickers"
         self.config_file = self.data_dir / "config.json"
         self.cache_dir = self.data_dir / "cache" / "rank_images"
         
@@ -66,6 +71,9 @@ class DataManager:
         
         # 初始化各个专门的组件
         self.group_store = GroupDataStore(self.groups_dir, self.logger)
+        self.message_content_store = MessageContentStore(self.message_contents_dir, self.logger)
+        self.sticker_stats_store = StickerStatsStore(self.stickers_dir, self.logger)
+        self.qq_title_backup_store = QQTitleBackupStore(self.data_dir / "qq_title_backups.json")
         self.config_manager = ConfigManager(self.config_file, self.logger)
         self.cache_manager = PluginCache(
             data_cache_maxsize=DATA_CACHE_MAXSIZE,
@@ -466,10 +474,13 @@ class DataManager:
             bool: 操作是否成功
         """
         group_id = normalize_group_id(group_id)
+        self.group_store._dirty_cache.pop(group_id, None)
         file_path = self.group_store._get_group_file_path(group_id)
         
         if await aiofiles.os.path.exists(file_path):
             await aiofiles.os.remove(file_path)
+        await self.message_content_store.clear_group_messages(group_id)
+        await self.sticker_stats_store.clear_group_stickers(group_id)
         
         # 清除缓存
         cache_key = f"group_data_{group_id}"
@@ -1037,9 +1048,63 @@ class DataManager:
         except (ValueError, TypeError) as e:
             self.logger.error(f"数据清理时参数错误: {e}")
     
+    async def append_user_message_content(
+        self,
+        group_id: str,
+        user_id: str,
+        text: str,
+        max_messages: int = 30,
+    ) -> bool:
+        """缓存一条群成员近期发言纯文本（仅在开启消息内容缓存开关时调用）。"""
+        return await self.message_content_store.append_message(
+            group_id=group_id,
+            user_id=user_id,
+            text=text,
+            max_messages=max_messages,
+        )
+
+    async def get_group_message_contents(
+        self,
+        group_id: str,
+        max_per_user: int = 30,
+        since_date=None,
+    ) -> Dict[str, List[str]]:
+        """读取群内各成员缓存的近期发言样本。"""
+        return await self.message_content_store.get_group_user_messages(
+            group_id=group_id,
+            max_per_user=max_per_user,
+            since_date=since_date,
+        )
+
+    async def record_group_stickers(
+        self,
+        group_id: str,
+        sticker_items: List[Dict[str, Any]],
+    ) -> int:
+        """记录群聊表情包使用频次并在后台按需缓存缩略图。"""
+        return await self.sticker_stats_store.record_stickers(
+            group_id=group_id,
+            items=sticker_items,
+        )
+
+    async def get_top_group_stickers(
+        self,
+        group_id: str,
+        target_dates: Optional[List[str]] = None,
+        limit: int = 6,
+    ) -> List[Dict[str, Any]]:
+        """获取群组当日（及近期补足）使用最多的表情包列表。"""
+        return await self.sticker_stats_store.get_top_stickers(
+            group_id=group_id,
+            target_dates=target_dates,
+            limit=limit,
+        )
+
     async def flush_all(self):
         """立即将所有脏数据写入磁盘（插件关闭时调用）
         
-        委托给 GroupDataStore.flush_all() 执行实际的刷盘操作。
+        委托给 GroupDataStore、MessageContentStore 与 StickerStatsStore 执行实际的刷盘操作。
         """
         await self.group_store.flush_all()
+        await self.message_content_store.flush_all()
+        await self.sticker_stats_store.flush_all()

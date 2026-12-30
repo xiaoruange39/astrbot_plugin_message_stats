@@ -19,8 +19,8 @@
   },
   "theme": {
     "type": "string",
-    "description": "排行榜主题风格",
-    "hint": "下雪主题：snow（晴雪）、snow_dark（雪夜），同时适用于个人统计卡片",
+    "description": "全局默认排行榜主题风格",
+    "hint": "未单独配置专属主题的群聊均使用此默认主题；可在下方「群组独立配置与定时推送任务」中为全部群或单个群单独指定主题（同时适用于个人统计卡片）",
     "default": "default",
     "options": [
       "default",
@@ -29,13 +29,30 @@
       "cartoon_light",
       "cartoon_dark",
       "snow",
-      "snow_dark"
+      "snow_dark",
+      "scrapbook",
+      "scrapbook_dark",
+      "geek",
+      "geek_light"
+    ],
+    "labels": [
+      "手绘卡通（默认浅色）",
+      "液态玻璃（浅色）",
+      "液态玻璃（深色）",
+      "手绘卡通（浅色）",
+      "手绘卡通（深色）",
+      "晴雪（浅色）",
+      "雪夜（深色）",
+      "活泼手记贴纸（浅色）",
+      "活泼手记贴纸（深色）",
+      "极客精密（黑曜石深色）",
+      "极客精密（实验室浅色）"
     ]
   },
   "font_path": {
     "type": "string",
     "description": "自定义字体路径",
-    "hint": "生成图片时使用的字体文件路径；也可在插件 Pages 页面上传并选择字体（会写入 message_stats 数据目录下的 resources/fonts/文件名），留空使用主题默认字体",
+    "hint": "生成图片时使用的字体文件路径；也可在插件 Pages 页面上传并选择字体（极客与手记主题使用各自内置专属字体），留空使用主题默认字体",
     "default": ""
   },
   "detailed_logging_enabled": {
@@ -46,14 +63,14 @@
   },
   "count_emoji_reactions": {
     "type": "bool",
-    "description": "是否计入贴表情消息",
-    "hint": "开启后，QQ 群消息贴表情回应（如 OneBot/NapCat 的 group_msg_emoji_like / reaction 通知事件）也会计入发言次数；默认关闭以防止反复贴表情刷榜（取消贴表情始终不计入）",
+    "description": "全局默认是否计入贴表情消息",
+    "hint": "开启后，QQ 群消息贴表情回应（如 OneBot/NapCat 的 group_msg_emoji_like / reaction 通知事件）也会计入发言次数；可在下方群组规则中对单个群单独开启或关闭（取消贴表情始终不计入）",
     "default": false
   },
   "rand": {
     "type": "int",
-    "description": "排行榜显示人数",
-    "hint": "排行榜中显示的用户数量，建议5-50人",
+    "description": "全局默认排行榜显示人数",
+    "hint": "未单独配置人数的群聊默认显示的用户数量，建议 5-50 人；可在下方群组规则中按群单独覆盖",
     "default": 20,
     "slider": {
       "min": 1,
@@ -63,14 +80,14 @@
   },
   "rank_trend_enabled": {
     "type": "bool",
-    "description": "显示排行榜趋势",
-    "hint": "开启后显示周期榜环比涨跌、名次变化，以及总榜近期活跃趋势",
+    "description": "全局默认显示排行榜趋势",
+    "hint": "开启后显示周期榜环比涨跌、名次变化，以及总榜近期活跃趋势；可在下方群组规则中按群单独覆盖",
     "default": true
   },
   "rank_trend_days": {
     "type": "int",
-    "description": "总榜趋势统计天数",
-    "hint": "总发言排行榜用于判断近期活跃趋势的天数，默认近7天",
+    "description": "全局默认总榜趋势统计天数",
+    "hint": "总发言排行榜用于判断近期活跃趋势的天数，默认近 7 天；可在下方群组规则中按群单独覆盖",
     "default": 7,
     "slider": {
       "min": 2,
@@ -87,37 +104,79 @@
   },
   "timer_tasks": {
     "type": "template_list",
-    "description": "定时推送任务",
-    "hint": "可添加多个定时推送任务；保存后每个任务会包含 __template_key 和对应配置项",
+    "full_width": true,
+    "description": "群组独立配置与定时推送任务",
+    "hint": "已将「定时推送任务」与「按群解耦配置（排行榜主题、显示人数、趋势、趋势天数、贴表情统计、头衔风格、头衔生成周期）」融合为一处：既可添加「全部群聊」规则一次填完所有群，也可添加「单个/指定群聊」规则针对特定群精细覆盖（单群规则优先级 > 多群规则 > 全群规则 > 全局默认）。群聊支持自动检测 AstrBot 已存在会话直接勾选，无需手敲群号！",
     "templates": {
       "rank_push": {
-        "name": "排行榜定时推送",
-        "hint": "在指定时间向指定群组推送发言排行榜",
+        "name": "指定群聊 · 定时推送与独立配置",
+        "hint": "直接从 AstrBot 已存在的群聊中勾选一个或多个群，设置定时推送及该群独立参数",
+        "display_item": "rule_name",
         "items": {
+          "rule_name": {
+            "type": "string",
+            "description": "规则备注名称（可选）",
+            "hint": "方便区分不同群或任务的备注，如「主力水群晚间榜」",
+            "default": ""
+          },
           "enabled": {
             "type": "bool",
-            "description": "启用此任务",
-            "hint": "关闭后此任务不会执行",
+            "description": "启用此规则",
+            "hint": "关闭后此规则内的定时推送与群独立设置均不生效",
+            "default": true
+          },
+          "apply_to_all_groups": {
+            "type": "bool",
+            "description": "应用到全部群聊（一次填完所有群）",
+            "hint": "开启后无需手动选择目标群组，自动对机器人已记录的所有未屏蔽群聊生效（单群独立规则仍可覆盖本条设置）",
+            "default": false
+          },
+          "target_groups": {
+            "type": "list",
+            "_special": "umo",
+            "items": {
+              "type": "string"
+            },
+            "condition": {
+              "apply_to_all_groups": false
+            },
+            "description": "目标群组（自动检测 AstrBot 已存在群聊）",
+            "hint": "点击右侧选择按钮可直接勾选 AstrBot 已存在的群聊（显示真实群名称，支持搜索与多选），也兼容手动填写群号",
+            "default": []
+          },
+          "push_enabled": {
+            "type": "bool",
+            "description": "启用定时推送排行榜",
+            "hint": "开启后按下方时间定时推送排行榜；若此规则仅用于单独修改群主题/头衔/人数/趋势等配置，关闭此项即可",
             "default": true
           },
           "push_time": {
             "type": "string",
-            "description": "推送时间",
-            "hint": "支持 HH:MM 格式（每日指定时间）或 cron 格式（如 0 9 * * * 表示每天9点）",
+            "condition": {
+              "push_enabled": true
+            },
+            "description": "定时推送时间",
+            "hint": "支持 HH:MM 格式（每日指定时间，如 23:55）或 cron 格式（如 0 9 * * *）",
             "default": "09:00"
-          },
-          "target_groups": {
-            "type": "list",
-            "description": "推送目标群组",
-            "hint": "需要接收定时推送的群组ID列表，留空则不推送",
-            "default": []
           },
           "rank_type": {
             "type": "string",
-            "description": "排行榜类型",
+            "condition": {
+              "push_enabled": true
+            },
+            "description": "推送排行榜类型",
             "hint": "选择定时推送的排行榜统计范围",
             "default": "daily",
             "options": [
+              "daily",
+              "yesterday",
+              "total",
+              "weekly",
+              "monthly",
+              "yearly",
+              "lastyear"
+            ],
+            "labels": [
               "今日榜",
               "昨日榜",
               "总榜",
@@ -125,6 +184,607 @@
               "本月榜",
               "本年榜",
               "去年榜"
+            ]
+          },
+          "theme": {
+            "type": "string",
+            "description": "该群排行榜与个人卡主题风格",
+            "hint": "为目标群组单独指定视觉主题，选「跟随全局默认」则继承上方全局主题",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "default",
+              "liquid_glass",
+              "liquid_glass_dark",
+              "cartoon_light",
+              "cartoon_dark",
+              "snow",
+              "snow_dark",
+              "scrapbook",
+              "scrapbook_dark",
+              "geek",
+              "geek_light"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "手绘卡通（默认浅色）",
+              "液态玻璃（浅色）",
+              "液态玻璃（深色）",
+              "手绘卡通（浅色）",
+              "手绘卡通（深色）",
+              "晴雪（浅色）",
+              "雪夜（深色）",
+              "活泼手记贴纸（浅色）",
+              "活泼手记贴纸（深色）",
+              "极客精密（黑曜石深色）",
+              "极客精密（实验室浅色）"
+            ]
+          },
+          "rand": {
+            "type": "int",
+            "description": "该群显示人数（0 = 跟随全局默认）",
+            "hint": "设为 0 表示跟随全局默认人数；设为 1-100 则单独指定这些群的排行榜上榜人数",
+            "default": 0,
+            "slider": {
+              "min": 0,
+              "max": 100,
+              "step": 1
+            }
+          },
+          "rank_trend_enabled": {
+            "type": "string",
+            "description": "该群是否显示排行榜趋势",
+            "hint": "单独控制这些群聊是否显示环比涨跌与活跃趋势",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "true",
+              "false"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "开启趋势显示",
+              "关闭趋势显示"
+            ]
+          },
+          "rank_trend_days": {
+            "type": "int",
+            "description": "该群总榜趋势天数（0 = 跟随全局默认）",
+            "hint": "设为 0 表示跟随全局默认天数；设为 2-30 则单独指定总榜近期趋势的统计窗口天数",
+            "default": 0,
+            "slider": {
+              "min": 0,
+              "max": 30,
+              "step": 1
+            }
+          },
+          "count_emoji_reactions": {
+            "type": "string",
+            "description": "该群是否计入贴表情消息",
+            "hint": "单独控制这些群聊是否将 QQ 群贴表情回应计入发言次数",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "true",
+              "false"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "计入发言次数",
+              "不计入发言次数"
+            ]
+          },
+          "title_style": {
+            "type": "string",
+            "description": "该群头衔生成风格",
+            "hint": "为目标群组单独指定 LLM 头衔风格预设，或选「自定义提示词」填写该群专属提示词",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "default",
+              "abstract",
+              "literary",
+              "xianxia",
+              "chuuni",
+              "cyber",
+              "workplace",
+              "custom"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "趣味综合（默认）",
+              "抽象发癫",
+              "文艺诗意",
+              "修仙武侠",
+              "中二幻想",
+              "赛博科技",
+              "职场打工人",
+              "自定义提示词"
+            ]
+          },
+          "custom_prompt": {
+            "type": "text",
+            "condition": {
+              "title_style": "custom"
+            },
+            "description": "该群专属头衔提示词",
+            "hint": "当「该群头衔生成风格」选为「自定义提示词」时生效；留空则回退全局提示词",
+            "default": "",
+            "editor_mode": true,
+            "editor_language": "markdown"
+          },
+          "llm_refresh_period": {
+            "type": "string",
+            "description": "该群头衔生成/刷新周期",
+            "hint": "单独指定目标群组的头衔刷新时间周期（按天 / 按星期 / 按月 / 仅按发言增量）",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "daily",
+              "weekly",
+              "monthly",
+              "increment"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "按天刷新（每日）",
+              "按星期刷新（每周）",
+              "按月刷新（每月）",
+              "仅按发言增量刷新"
+            ]
+          }
+        }
+      },
+      "all_groups_rule": {
+        "name": "全部群聊 · 一次填完所有群",
+        "hint": "一键对机器人已记录的所有群聊统一生效（单群独立规则仍可单独覆盖）",
+        "display_item": "rule_name",
+        "items": {
+          "rule_name": {
+            "type": "string",
+            "description": "规则备注名称（可选）",
+            "hint": "例如「全群每日晚间总结」",
+            "default": "全部群聊统一规则"
+          },
+          "enabled": {
+            "type": "bool",
+            "description": "启用此规则",
+            "hint": "关闭后此规则不生效",
+            "default": true
+          },
+          "apply_to_all_groups": {
+            "type": "bool",
+            "description": "应用到全部群聊（一次填完所有群）",
+            "hint": "开启后自动对所有未屏蔽群聊生效；关闭后可改为勾选指定群聊",
+            "default": true
+          },
+          "target_groups": {
+            "type": "list",
+            "_special": "umo",
+            "items": {
+              "type": "string"
+            },
+            "condition": {
+              "apply_to_all_groups": false
+            },
+            "description": "目标群组（自动检测 AstrBot 已存在群聊）",
+            "hint": "点击选择按钮可直接勾选 AstrBot 已存在的群聊",
+            "default": []
+          },
+          "push_enabled": {
+            "type": "bool",
+            "description": "启用定时推送排行榜",
+            "hint": "开启后在指定时间自动向全部未屏蔽且有发言记录的群聊推送榜单",
+            "default": true
+          },
+          "push_time": {
+            "type": "string",
+            "condition": {
+              "push_enabled": true
+            },
+            "description": "定时推送时间",
+            "hint": "支持 HH:MM 格式（如 23:55）或 cron 格式",
+            "default": "23:55"
+          },
+          "rank_type": {
+            "type": "string",
+            "condition": {
+              "push_enabled": true
+            },
+            "description": "推送排行榜类型",
+            "hint": "选择定时推送的排行榜统计范围",
+            "default": "daily",
+            "options": [
+              "daily",
+              "yesterday",
+              "total",
+              "weekly",
+              "monthly",
+              "yearly",
+              "lastyear"
+            ],
+            "labels": [
+              "今日榜",
+              "昨日榜",
+              "总榜",
+              "本周榜",
+              "本月榜",
+              "本年榜",
+              "去年榜"
+            ]
+          },
+          "theme": {
+            "type": "string",
+            "description": "统一排行榜与个人卡主题风格",
+            "hint": "统一指定主题风格，选「跟随全局默认」则继承全局设置",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "default",
+              "liquid_glass",
+              "liquid_glass_dark",
+              "cartoon_light",
+              "cartoon_dark",
+              "snow",
+              "snow_dark",
+              "scrapbook",
+              "scrapbook_dark",
+              "geek",
+              "geek_light"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "手绘卡通（默认浅色）",
+              "液态玻璃（浅色）",
+              "液态玻璃（深色）",
+              "手绘卡通（浅色）",
+              "手绘卡通（深色）",
+              "晴雪（浅色）",
+              "雪夜（深色）",
+              "活泼手记贴纸（浅色）",
+              "活泼手记贴纸（深色）",
+              "极客精密（黑曜石深色）",
+              "极客精密（实验室浅色）"
+            ]
+          },
+          "rand": {
+            "type": "int",
+            "description": "统一显示人数（0 = 跟随全局默认）",
+            "hint": "0 表示跟随全局默认人数；1-100 覆盖显示人数",
+            "default": 0,
+            "slider": {
+              "min": 0,
+              "max": 100,
+              "step": 1
+            }
+          },
+          "rank_trend_enabled": {
+            "type": "string",
+            "description": "统一是否显示排行榜趋势",
+            "hint": "控制是否显示环比涨跌与活跃趋势",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "true",
+              "false"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "开启趋势显示",
+              "关闭趋势显示"
+            ]
+          },
+          "rank_trend_days": {
+            "type": "int",
+            "description": "统一总榜趋势天数（0 = 跟随全局默认）",
+            "hint": "0 表示跟随全局默认天数；2-30 覆盖总榜趋势统计窗口",
+            "default": 0,
+            "slider": {
+              "min": 0,
+              "max": 30,
+              "step": 1
+            }
+          },
+          "count_emoji_reactions": {
+            "type": "string",
+            "description": "统一是否计入贴表情消息",
+            "hint": "控制是否将贴表情回应计入发言次数",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "true",
+              "false"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "计入发言次数",
+              "不计入发言次数"
+            ]
+          },
+          "title_style": {
+            "type": "string",
+            "description": "统一头衔生成风格",
+            "hint": "指定头衔生成风格预设或自定义提示词",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "default",
+              "abstract",
+              "literary",
+              "xianxia",
+              "chuuni",
+              "cyber",
+              "workplace",
+              "custom"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "趣味综合（默认）",
+              "抽象发癫",
+              "文艺诗意",
+              "修仙武侠",
+              "中二幻想",
+              "赛博科技",
+              "职场打工人",
+              "自定义提示词"
+            ]
+          },
+          "custom_prompt": {
+            "type": "text",
+            "condition": {
+              "title_style": "custom"
+            },
+            "description": "专属头衔提示词",
+            "hint": "当头衔风格选为「自定义提示词」时生效",
+            "default": "",
+            "editor_mode": true,
+            "editor_language": "markdown"
+          },
+          "llm_refresh_period": {
+            "type": "string",
+            "description": "统一头衔生成/刷新周期",
+            "hint": "指定头衔刷新时间周期",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "daily",
+              "weekly",
+              "monthly",
+              "increment"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "按天刷新（每日）",
+              "按星期刷新（每周）",
+              "按月刷新（每月）",
+              "仅按发言增量刷新"
+            ]
+          }
+        }
+      },
+      "group_override": {
+        "name": "单个/指定群聊 · 仅独立设置（不开启定时推送）",
+        "hint": "单独为某个群解耦主题风格、头衔风格、头衔刷新周期、人数、趋势或贴表情设置，不额外新增定时推送",
+        "display_item": "rule_name",
+        "items": {
+          "rule_name": {
+            "type": "string",
+            "description": "规则备注名称（可选）",
+            "hint": "例如「技术群极客风独立设置」",
+            "default": ""
+          },
+          "enabled": {
+            "type": "bool",
+            "description": "启用此规则",
+            "hint": "关闭后这些群聊将回退使用上层或全局默认设置",
+            "default": true
+          },
+          "apply_to_all_groups": {
+            "type": "bool",
+            "description": "应用到全部群聊",
+            "hint": "默认关闭，仅对下方所选群聊生效",
+            "default": false
+          },
+          "target_groups": {
+            "type": "list",
+            "_special": "umo",
+            "items": {
+              "type": "string"
+            },
+            "condition": {
+              "apply_to_all_groups": false
+            },
+            "description": "目标群组（自动检测 AstrBot 已存在群聊）",
+            "hint": "点击右侧选择按钮可直接勾选 AstrBot 已存在的群聊（带群名称，无需手敲群号）",
+            "default": []
+          },
+          "push_enabled": {
+            "type": "bool",
+            "description": "同时启用定时推送",
+            "hint": "默认关闭（仅覆盖群组设置）；如需同时为该群单独增加定时推送，开启此项即可",
+            "default": false
+          },
+          "push_time": {
+            "type": "string",
+            "condition": {
+              "push_enabled": true
+            },
+            "description": "定时推送时间",
+            "hint": "支持 HH:MM 格式或 cron 格式",
+            "default": "09:00"
+          },
+          "rank_type": {
+            "type": "string",
+            "condition": {
+              "push_enabled": true
+            },
+            "description": "推送排行榜类型",
+            "hint": "选择定时推送的排行榜统计范围",
+            "default": "daily",
+            "options": [
+              "daily",
+              "yesterday",
+              "total",
+              "weekly",
+              "monthly",
+              "yearly",
+              "lastyear"
+            ],
+            "labels": [
+              "今日榜",
+              "昨日榜",
+              "总榜",
+              "本周榜",
+              "本月榜",
+              "本年榜",
+              "去年榜"
+            ]
+          },
+          "theme": {
+            "type": "string",
+            "description": "该群排行榜与个人卡主题风格",
+            "hint": "为该群单独指定主题风格，选「跟随全局默认」则不覆盖",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "default",
+              "liquid_glass",
+              "liquid_glass_dark",
+              "cartoon_light",
+              "cartoon_dark",
+              "snow",
+              "snow_dark",
+              "scrapbook",
+              "scrapbook_dark",
+              "geek",
+              "geek_light"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "手绘卡通（默认浅色）",
+              "液态玻璃（浅色）",
+              "液态玻璃（深色）",
+              "手绘卡通（浅色）",
+              "手绘卡通（深色）",
+              "晴雪（浅色）",
+              "雪夜（深色）",
+              "活泼手记贴纸（浅色）",
+              "活泼手记贴纸（深色）",
+              "极客精密（黑曜石深色）",
+              "极客精密（实验室浅色）"
+            ]
+          },
+          "rand": {
+            "type": "int",
+            "description": "该群显示人数（0 = 跟随全局默认）",
+            "hint": "设为 0 表示跟随全局默认；设为 1-100 单独指定该群排行榜显示人数",
+            "default": 0,
+            "slider": {
+              "min": 0,
+              "max": 100,
+              "step": 1
+            }
+          },
+          "rank_trend_enabled": {
+            "type": "string",
+            "description": "该群是否显示排行榜趋势",
+            "hint": "单独控制该群是否显示环比涨跌与活跃趋势",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "true",
+              "false"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "开启趋势显示",
+              "关闭趋势显示"
+            ]
+          },
+          "rank_trend_days": {
+            "type": "int",
+            "description": "该群总榜趋势天数（0 = 跟随全局默认）",
+            "hint": "设为 0 表示跟随全局默认；设为 2-30 单独指定总榜近期趋势天数",
+            "default": 0,
+            "slider": {
+              "min": 0,
+              "max": 30,
+              "step": 1
+            }
+          },
+          "count_emoji_reactions": {
+            "type": "string",
+            "description": "该群是否计入贴表情消息",
+            "hint": "单独控制该群是否将贴表情回应计入发言次数",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "true",
+              "false"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "计入发言次数",
+              "不计入发言次数"
+            ]
+          },
+          "title_style": {
+            "type": "string",
+            "description": "该群头衔生成风格",
+            "hint": "单独指定该群头衔生成风格预设，或选「自定义提示词」填写下方专属提示词",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "default",
+              "abstract",
+              "literary",
+              "xianxia",
+              "chuuni",
+              "cyber",
+              "workplace",
+              "custom"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "趣味综合（默认）",
+              "抽象发癫",
+              "文艺诗意",
+              "修仙武侠",
+              "中二幻想",
+              "赛博科技",
+              "职场打工人",
+              "自定义提示词"
+            ]
+          },
+          "custom_prompt": {
+            "type": "text",
+            "condition": {
+              "title_style": "custom"
+            },
+            "description": "该群专属头衔提示词",
+            "hint": "当「该群头衔生成风格」选为「自定义提示词」时生效",
+            "default": "",
+            "editor_mode": true,
+            "editor_language": "markdown"
+          },
+          "llm_refresh_period": {
+            "type": "string",
+            "description": "该群头衔生成/刷新周期",
+            "hint": "单独指定该群头衔刷新周期（按天 / 按星期 / 按月 / 仅按发言增量）",
+            "default": "follow_global",
+            "options": [
+              "follow_global",
+              "daily",
+              "weekly",
+              "monthly",
+              "increment"
+            ],
+            "labels": [
+              "跟随全局默认",
+              "按天刷新（每日）",
+              "按星期刷新（每周）",
+              "按月刷新（每月）",
+              "仅按发言增量刷新"
             ]
           }
         }
@@ -142,7 +802,6 @@
     "item_type": "int",
     "description": "里程碑次数列表",
     "hint": "触发推送的发言次数里程碑，如 666、1000、5000、10000",
-
     "default": [666, 1000, 2333, 5000, 6666, 10000, 23333]
   },
   "blocked_users": {
@@ -153,8 +812,12 @@
   },
   "blocked_groups": {
     "type": "list",
-    "description": "屏蔽群聊列表",
-    "hint": "屏蔽指定群聊，使其不统计发言数据且无法使用排行榜指令。请输入完整的群组ID。",
+    "_special": "umo",
+    "items": {
+      "type": "string"
+    },
+    "description": "屏蔽群聊列表（可直接选择已存在群聊）",
+    "hint": "屏蔽指定群聊，使其不统计发言数据、不接收全群定时推送且无法使用排行榜指令。点击可直接从 AstrBot 已存在群聊中勾选，也支持手填群号。",
     "default": []
   },
   "tg_bot_token": {
@@ -182,10 +845,46 @@
     "default": "",
     "hint": "选择用于生成头衔的 LLM Provider。留空则使用当前会话的默认 Provider"
   },
+  "llm_title_style": {
+    "type": "string",
+    "description": "全局默认头衔生成风格",
+    "hint": "选择全局默认的头衔风格预设（未在上方群组规则中单独指定头衔风格的群组均使用此风格；切换后下次生成将自动按新风格刷新头衔）。",
+    "default": "default",
+    "options": [
+      "default",
+      "abstract",
+      "literary",
+      "xianxia",
+      "chuuni",
+      "cyber",
+      "workplace",
+      "custom"
+    ],
+    "labels": [
+      "趣味综合（默认）",
+      "抽象发癫",
+      "文艺诗意",
+      "修仙武侠",
+      "中二幻想",
+      "赛博科技",
+      "职场打工人",
+      "自定义提示词"
+    ],
+    "subtitles": [
+      "霸气、搞怪、机智调侃兼具的群聊经典趣味风格",
+      "互联网抽象热梗、电子精神状态、荒诞好笑的乐子人风格",
+      "山海星辰、人间烟火、清雅浪漫的散文诗意风格",
+      "宗门境界、剑道仙尊、隐世散修的仙侠江湖风格",
+      "终焉言灵、深渊契约、星界魔导的二次元中二风格",
+      "霓虹矩阵、超频算力、深网幽灵的赛博朋克风格",
+      "首席摸鱼官、带薪水群、茶水间情报的打工人幽默风格",
+      "完全使用下方「头衔生成提示词」文本框中的自定义内容"
+    ]
+  },
   "llm_system_prompt": {
     "type": "text",
-    "description": "头衔生成提示词",
-    "hint": "用于控制头衔生成风格颜色和JSON格式，留空则使用默认模板。",
+    "description": "全局头衔生成提示词",
+    "hint": "当「全局默认头衔生成风格」选为「自定义提示词」（或「趣味综合（默认）」下手动修改了本框内容）时生效；留空则使用所选预设风格模板。",
     "default": "你是一个擅长给群成员起有趣头衔的群聊分析师，也是一个配色大师。\n请根据以下群成员的发言统计数据，为每个成员生成一个富有创意、幽默且贴合其发言风格的头衔，并为每个头衔搭配一个合适的颜色。\n\n要求：\n1. 头衔要简短（不超过6个汉字），朗朗上口\n2. 结合数据特征（发言总数、排名、活跃天数等）进行创意发挥\n3. 风格可以多样：霸气、搞怪、吐槽、中二均可\n4. 不要使用侮辱性词汇\n5. 对发言最多的前3名给出更夸张、更酷的头衔\n6. 为每个头衔搭配一个颜色，颜色要契合头衔的气质含义，例如：红色（#EF4444）代表热情霸气，蓝色（#3B82F6）代表沉稳冷静，紫色（#8B5CF6）代表神秘高贵，绿色（#22C55E）代表生机活力，橙色（#F97316）代表欢乐活泼，粉色（#EC4899）代表可爱温柔，青色（#06B6D4）代表清新灵动\n\n请严格按照以下JSON格式返回，不要包含任何其他内容：\n```json\n{\n  \"titles\": {\n    \"用户ID_1\": {\n      \"title\": \"头衔1\",\n      \"color\": \"#3B82F6\"\n    },\n    \"用户ID_2\": {\n      \"title\": \"头衔2\",\n      \"color\": \"#EF4444\"\n    }\n  }\n}\n```",
     "editor_mode": true,
     "editor_language": "markdown"
@@ -203,11 +902,52 @@
   },
   "llm_min_daily_messages": {
     "type": "int",
-    "description": "每日发言次数最小值（头衔分析）",
-    "hint": "只有当日发言次数达到此值的用户，LLM才会为其生成头衔。设为0则分析所有有发言的用户。",
+    "description": "头衔刷新最小发言增量阈值",
+    "hint": "进入新的刷新周期（天/周/月）或无头衔时，需要新增（或累计）达到此发言条数才会触发 LLM 生成新头衔。设为 0 表示只要有新发言（>=1 条）即参与本周期刷新。",
     "default": 0,
     "slider": {
       "min": 0,
+      "max": 100,
+      "step": 5
+    }
+  },
+  "llm_refresh_period": {
+    "type": "string",
+    "description": "全局默认头衔自动刷新周期",
+    "hint": "控制未单独配置刷新周期的群聊何时重新生成头衔（可在上方「群组独立配置与定时推送任务」中按群单独设置不同周期）。",
+    "default": "daily",
+    "options": [
+      "daily",
+      "weekly",
+      "monthly",
+      "increment"
+    ],
+    "labels": [
+      "按天刷新（每日）",
+      "按星期刷新（每周）",
+      "按月刷新（每月）",
+      "仅按发言增量刷新"
+    ],
+    "subtitles": [
+      "跨自然日后，有新发言且达到最小阈值的成员重新生成头衔",
+      "跨自然周（每周一）后，有新发言且达到最小阈值的成员重新生成头衔",
+      "跨自然月（每月1日）后，有新发言且达到最小阈值的成员重新生成头衔",
+      "不按固定日期刷新，仅无头衔或新增发言达到上方阈值时才重新生成"
+    ]
+  },
+  "llm_cache_message_content": {
+    "type": "bool",
+    "description": "缓存群友发言内容用于生成头衔",
+    "hint": "开启后，插件会将每位成员近期的纯文本发言保存在独立环形缓存中（自动剥离链接/CQ码、超长截断并淘汰旧消息），生成头衔时结合其真实聊天话题、兴趣与口头禅定制专属头衔；关闭时不记录任何消息内容。",
+    "default": false
+  },
+  "llm_max_cached_messages": {
+    "type": "int",
+    "description": "每人最大缓存消息条数",
+    "hint": "开启「缓存群友发言内容」后，每位群成员最多保留的近期纯文本发言条数（环形覆盖，不会无限增长）。建议 15-50 条。",
+    "default": 30,
+    "slider": {
+      "min": 5,
       "max": 100,
       "step": 5
     }
@@ -217,5 +957,20 @@
     "description": "手动查询时也启用LLM分析",
     "hint": "开启后，使用发言榜、今日发言榜等手动命令时也会调用LLM生成头衔（注意会产生Token消耗）",
     "default": false
+  },
+  "llm_sync_qq_title": {
+    "type": "bool",
+    "description": "同步下发头衔到 QQ 群专属头衔",
+    "hint": "开启后，在为群成员生成新头衔时，同步通过 OneBot v11（aiocqhttp，如 NapCat/Lagrange）将头衔下发为群友真实的 QQ 群专属头衔（仅机器人是 QQ 群主时生效）。插件会在开启前及每次首次下发前自动缓存备份成员原有的群专属头衔，后续关闭本开关（或发送 /恢复群头衔）时会自动无损还原原头衔。",
+    "default": false
+  },
+  "llm_title_blocked_users": {
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "description": "头衔生成黑名单（不参与头衔生成与下发）",
+    "hint": "在此列表中的成员仍正常统计发言次数与上榜，但不会为其生成或展示 LLM 头衔，也不会下发 QQ 群专属头衔（若此前已下发过插件头衔，会自动恢复其原头衔）。支持填纯用户ID（所有群生效，如 123456）或 群号:用户ID（仅指定群生效，如 1081839722:123456）；群友也可在群内发送 /不想玩头衔 自助退出。",
+    "default": []
   }
 }

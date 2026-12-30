@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="{{ 'night' if is_dark else 'day' }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}{% endblock %}</title>
+    <style>
+        {{ scrapbook_font_css | default('') | safe }}
+        :root {
+            --hand-font: 'NotebookPunct', 'NotebookJasonHand', 'NotebookYozai', sans-serif;
+            --desk: #dfd3be;
+            --desk-grain: rgba(95, 72, 46, 0.08);
+            --cover-board: #5b4331;
+            --cover-border: #3f2d20;
+            --paper: #fcf8ee;
+            --paper-halo: rgba(252, 248, 238, 0.90);
+            --paper-edge-a: #f4ecda;
+            --paper-edge-b: #d7cab2;
+            --paper-edge-c: #ebe0c9;
+            --gutter-shade: rgba(78, 58, 36, 0.13);
+            --ruled-line: #c4d5e3;
+            --header-rule: #cf7969;
+            --margin-rule: rgba(218, 102, 86, 0.50);
+            --hole-bg: #3b2c20;
+            --hole-wall: #cbbba1;
+            --ink: #231d19;
+            --ink-stroke: 0px;
+            --muted: #6e5f52;
+            --leader: #b5a594;
+            --coral: #d84b35;
+            --honey: #c87d12;
+            --mint: #1d8f7e;
+            --sticker-filter: contrast(0.84) brightness(1.07) saturate(0.92);
+            --sticker-shadow: rgba(45, 32, 18, 0.16);
+            --book-shadow: rgba(36, 24, 12, 0.34);
+            --highlight: rgba(255, 226, 92, 0.68);
+            --highlight-me: rgba(255, 190, 120, 0.52);
+        }
+        .night {
+            --desk: #12100e;
+            --desk-grain: rgba(255, 235, 210, 0.035);
+            --cover-board: #0d0b0a;
+            --cover-border: #2a231e;
+            --paper: #231e1b;
+            --paper-halo: rgba(35, 30, 27, 0.92);
+            --paper-edge-a: #332b26;
+            --paper-edge-b: #1b1714;
+            --paper-edge-c: #2a231f;
+            --gutter-shade: rgba(0, 0, 0, 0.38);
+            --ruled-line: rgba(142, 166, 190, 0.19);
+            --header-rule: rgba(224, 118, 102, 0.60);
+            --margin-rule: rgba(224, 114, 98, 0.38);
+            --hole-bg: #090807;
+            --hole-wall: #423730;
+            --ink: #f3eae0;
+            --ink-stroke: 0px;
+            --muted: #a69586;
+            --leader: #5e5046;
+            --coral: #ff7e6b;
+            --honey: #f5be49;
+            --mint: #4ad1bd;
+            --sticker-filter: contrast(0.82) brightness(0.72) saturate(0.88);
+            --sticker-shadow: rgba(0, 0, 0, 0.36);
+            --book-shadow: rgba(0, 0, 0, 0.68);
+            --highlight: rgba(235, 172, 42, 0.45);
+            --highlight-me: rgba(240, 115, 85, 0.38);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body, body * {
+            font-family: var(--hand-font) !important;
+        }
+        body {
+            background-color: var(--desk);
+            background-image:
+                radial-gradient(ellipse 90% 70% at 50% 35%, rgba(255, 248, 232, 0.18), transparent 75%),
+                radial-gradient(circle, var(--desk-grain) 1.1px, transparent 1.25px);
+            background-size: 100% 100%, 18px 18px;
+            color: var(--ink);
+            font-size: 22px;
+            line-height: 1.35;
+            font-variant-numeric: tabular-nums;
+            -webkit-font-smoothing: antialiased;
+            padding: 18px 0 26px;
+        }
+        .svg-defs { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
+        .clip { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+
+        /* 纯净手写墨迹：去除任何文字描边，让笔迹像真实水笔墨水一样直接落在横线与贴纸上 */
+        .pen-ink,
+        .ink-halo {
+            -webkit-text-stroke: 0;
+            text-shadow: none;
+        }
+
+        /* 厚重硬壳线圈笔记本整体物理结构（硬质封底 + 16px 厚叠纸书口纹路 + 顶页 + 写实立体双金属线圈） */
+        .book-shell {
+            position: relative;
+            margin-left: 14px;
+            padding-right: 19px;
+            padding-bottom: 21px;
+        }
+        /* 最底层硬壳牛皮/皮革封底 */
+        .book-cover-back {
+            position: absolute;
+            top: 4px;
+            left: -3px;
+            right: 0;
+            bottom: 0;
+            background:
+                linear-gradient(135deg, rgba(255, 255, 255, 0.06), rgba(0, 0, 0, 0.18)),
+                var(--cover-board);
+            border: 1.5px solid var(--cover-border);
+            border-radius: 6px 14px 15px 8px;
+            box-shadow:
+                0 22px 46px var(--book-shadow),
+                0 6px 14px rgba(0, 0, 0, 0.20);
+            z-index: 0;
+        }
+        /* 右侧厚书页切口（精细百页纸层叠条纹 + 立体弧度阴影） */
+        .page-stack-right {
+            position: absolute;
+            top: 5px;
+            right: 5px;
+            bottom: 18px;
+            width: 15px;
+            z-index: 1;
+            border-radius: 0 8px 4px 0;
+            background-image:
+                linear-gradient(90deg, rgba(0, 0, 0, 0.16) 0%, transparent 24%, rgba(0, 0, 0, 0.08) 100%),
+                repeating-linear-gradient(
+                    90deg,
+                    var(--paper-edge-a) 0px,
+                    var(--paper-edge-a) 1.3px,
+                    var(--paper-edge-b) 1.3px,
+                    var(--paper-edge-c) 2.6px
+                );
+            border-right: 1px solid rgba(90, 68, 45, 0.30);
+        }
+        /* 底部厚书页切口（精细百页横纹 + 阶梯折角阴影） */
+        .page-stack-bottom {
+            position: absolute;
+            left: 4px;
+            right: 6px;
+            bottom: 5px;
+            height: 16px;
+            z-index: 1;
+            border-radius: 0 0 8px 5px;
+            background-image:
+                linear-gradient(180deg, rgba(0, 0, 0, 0.17) 0%, transparent 26%, rgba(0, 0, 0, 0.10) 100%),
+                repeating-linear-gradient(
+                    180deg,
+                    var(--paper-edge-a) 0px,
+                    var(--paper-edge-a) 1.3px,
+                    var(--paper-edge-b) 1.3px,
+                    var(--paper-edge-c) 2.6px
+                );
+            border-bottom: 1px solid rgba(90, 68, 45, 0.34);
+        }
+
+        /* 顶层书写纸页 */
+        .notebook {
+            position: relative;
+            z-index: 2;
+            isolation: isolate;
+            background-color: var(--paper);
+            background-image:
+                linear-gradient(90deg, var(--gutter-shade) 0px, transparent 36px),
+                linear-gradient(
+                    90deg,
+                    transparent 86px,
+                    var(--margin-rule) 86px,
+                    var(--margin-rule) 87.5px,
+                    transparent 87.5px,
+                    transparent 91px,
+                    var(--margin-rule) 91px,
+                    var(--margin-rule) 92px,
+                    transparent 92px
+                );
+            border-radius: 4px 10px 9px 4px;
+            border: 1px solid rgba(130, 105, 78, 0.24);
+            box-shadow:
+                1px 1px 0 var(--paper-edge-c),
+                2px 2px 4px rgba(0, 0, 0, 0.08);
+            overflow: hidden;
+        }
+
+        /* 写实立体拉丝钢双线圈装订（跨越书脊边缘并穿入纸页方孔，带真实投影与高光） */
+        .wire-o-spine {
+            position: absolute;
+            left: -16px;
+            top: 18px;
+            bottom: 34px;
+            width: 58px;
+            z-index: 6;
+            pointer-events: none;
+        }
+        .wire-o-spine svg {
+            width: 100%;
+            height: 100%;
+            display: block;
+            overflow: visible;
+        }
+
+        /* 普通纸质表情包贴纸：直接以原图轮廓与比例为准，不在外围加任何白边/边框/撕边/高光材质效果 */
+        .sticker-layer {
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            overflow: hidden;
+            z-index: 2;
+        }
+        .sticker-scrap {
+            position: absolute;
+            display: inline-block;
+            line-height: 0;
+            filter: drop-shadow(0 1.5px 3px var(--sticker-shadow));
+        }
+        .sticker-scrap img {
+            display: block;
+            width: var(--st-size, 110px);
+            height: auto;
+            max-height: calc(var(--st-size, 110px) * 1.35);
+            object-fit: contain;
+            filter: var(--sticker-filter);
+        }
+        /* 手工剪刀直接裁切原图：大部分为微歪梯形或缺角裁剪，仅少数接近规整矩形 */
+        .sticker-scrap img.cut-perfect {
+            clip-path: polygon(0.5% 0.5%, 99.5% 0%, 99.2% 99.5%, 0% 99.2%);
+        }
+        .sticker-scrap img.cut-trapezoid-a {
+            clip-path: polygon(8% 1%, 93% 3%, 100% 98%, 0% 99%);
+        }
+        .sticker-scrap img.cut-trapezoid-b {
+            clip-path: polygon(0% 0%, 98% 8%, 93% 93%, 3% 100%);
+        }
+        .sticker-scrap img.cut-missing-tr {
+            clip-path: polygon(1% 3%, 76% 0%, 100% 24%, 98% 99%, 0% 97%);
+        }
+        .sticker-scrap img.cut-missing-bl {
+            clip-path: polygon(3% 0%, 99% 2%, 96% 99%, 23% 100%, 0% 76%);
+        }
+        .sticker-scrap img.cut-missing-tl {
+            clip-path: polygon(22% 0%, 98% 3%, 100% 97%, 2% 100%, 0% 23%);
+        }
+        .sticker-scrap img.cut-trapezoid-snip {
+            clip-path: polygon(6% 2%, 97% 0%, 100% 78%, 78% 100%, 0% 95%);
+        }
+        .doodle-scrap {
+            position: absolute;
+            opacity: 0.42;
+            color: var(--coral);
+        }
+
+        /* 荧光笔马克笔涂抹头衔：文字保持正常深色水笔字迹，背景为斜头荧光笔半透明涂抹笔触 */
+        .highlighter-title {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            padding: 0 10px 1px 11px;
+            margin: 0 2px;
+            font-size: 17.5px;
+            line-height: 1.25;
+            color: var(--ink) !important;
+            flex-shrink: 0;
+            max-width: 210px;
+            isolation: isolate;
+        }
+        .highlighter-title::before {
+            content: '';
+            position: absolute;
+            left: 1px;
+            right: 1px;
+            top: 12%;
+            bottom: 8%;
+            z-index: -1;
+            background-color: var(--hl-bg, rgba(255, 224, 71, 0.58));
+            background-image: linear-gradient(
+                90deg,
+                var(--hl-edge, rgba(255, 210, 40, 0.78)) 0%,
+                transparent 12%,
+                transparent 88%,
+                var(--hl-edge, rgba(255, 210, 40, 0.82)) 100%
+            );
+            /* 真实斜头荧光笔收笔切角与不规则边缘 */
+            clip-path: polygon(6px 4%, 100% 0%, calc(100% - 5px) 96%, 0% 100%);
+            border-radius: 2px;
+            transform: rotate(-0.9deg);
+        }
+        .highlighter-title span {
+            position: relative;
+            color: var(--ink);
+        }
+        {% block styles %}{% endblock %}
+    </style>
+</head>
+{% macro render_hand_title(label, color) -%}
+    {% if label %}
+    {% set hl = color if color else '#facc15' %}
+    <span class="highlighter-title" style="--hl-bg: {{ hl }}54; --hl-edge: {{ hl }}82;"><span class="clip">{{ label }}</span></span>
+    {% endif %}
+{%- endmacro %}
+{% macro render_wire_o_spine() -%}
+    <div class="wire-o-spine" aria-hidden="true">
+        <svg preserveAspectRatio="none">
+            <defs>
+                <!-- 拉丝不锈钢圆柱体高光反射渐变 -->
+                <linearGradient id="steel-wire-grad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#1e242b"/>
+                    <stop offset="20%" stop-color="#7c8796"/>
+                    <stop offset="42%" stop-color="#f8fafc"/>
+                    <stop offset="56%" stop-color="#cbd5e1"/>
+                    <stop offset="82%" stop-color="#475569"/>
+                    <stop offset="100%" stop-color="#15191f"/>
+                </linearGradient>
+                <!-- 线圈左侧弯曲暗部高光渐变 -->
+                <linearGradient id="steel-loop-side" x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stop-color="#334155"/>
+                    <stop offset="35%" stop-color="#e2e8f0"/>
+                    <stop offset="70%" stop-color="#94a3b8"/>
+                    <stop offset="100%" stop-color="#475569"/>
+                </linearGradient>
+                <pattern id="wire-o-unit" x="0" y="0" width="58" height="46" patternUnits="userSpaceOnUse">
+                    <!-- 纸面模切方圆装订孔（含内壁纸张厚度层与深孔底阴影） -->
+                    <rect x="33" y="13" width="13.5" height="16" rx="2.6" fill="var(--hole-bg)"/>
+                    <path d="M33.5 16.5 H46 V14.5 Q46 13.5 45 13.5 H34.5 Q33.5 13.5 33.5 14.5 Z" fill="var(--hole-wall)" opacity="0.72"/>
+                    <rect x="33" y="13" width="13.5" height="16" rx="2.6" fill="none" stroke="rgba(0,0,0,0.38)" stroke-width="1"/>
+
+                    <!-- 双线圈投射在纸面与书脊上的柔和真实投影 -->
+                    <path d="M6 20 C16 17, 31 18, 41 22" fill="none" stroke="rgba(20,14,8,0.28)" stroke-width="4.2" stroke-linecap="round"/>
+                    <path d="M6 27.5 C16 24.5, 31 25.5, 41 29.5" fill="none" stroke="rgba(20,14,8,0.26)" stroke-width="4.2" stroke-linecap="round"/>
+
+                    <!-- 后侧回环钢丝（绕过书背） -->
+                    <path d="M9 17 C2 18, 2 25, 9 25.5" fill="none" stroke="url(#steel-loop-side)" stroke-width="3.2" stroke-linecap="round"/>
+
+                    <!-- 双金属主线圈（带立体弧度穿入装订孔内） -->
+                    <path d="M7 17.2 C18 14.2, 30 14.8, 40.5 18.2" fill="none" stroke="url(#steel-wire-grad)" stroke-width="4.1" stroke-linecap="round"/>
+                    <path d="M7 24.6 C18 21.6, 30 22.2, 40.5 25.6" fill="none" stroke="url(#steel-wire-grad)" stroke-width="4.1" stroke-linecap="round"/>
+
+                    <!-- 金属丝顶端穿入孔内的暗部收口 -->
+                    <circle cx="40.8" cy="18.4" r="1.8" fill="#1e242b" opacity="0.75"/>
+                    <circle cx="40.8" cy="25.8" r="1.8" fill="#1e242b" opacity="0.75"/>
+                </pattern>
+            </defs>
+            <rect x="0" y="0" width="58" height="100%" fill="url(#wire-o-unit)"/>
+        </svg>
+    </div>
+{%- endmacro %}
+<body data-canvas-margin="36">
+    {% block body %}{% endblock %}
+</body>
+</html>

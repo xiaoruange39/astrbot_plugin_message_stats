@@ -180,6 +180,13 @@ class WebPanelMixin:
                 if not users:
                     return self._jsonify({"status":"ok","data":{"group":None}})
                 act = [u for u in users if u.message_count>0]
+                # 根据该群独立配置解析显示人数上限
+                group_umo = self.group_unified_msg_origins.get(str(gid), "")
+                group_cfg = (
+                    self.plugin_config.resolve_for_group(gid, group_umo)
+                    if hasattr(self.plugin_config, "resolve_for_group")
+                    else self.plugin_config
+                )
                 # 根据 rank_type 计算时间段内数据
                 start, end = self._get_web_rank_period(rank_type)
 
@@ -193,16 +200,40 @@ class WebPanelMixin:
                     act_with_period.sort(key=lambda x: x[1], reverse=True)
                     tm = sum(c for _, c in act_with_period)
                     tu = []
-                    for u, pc in act_with_period[:self.plugin_config.rand]:
+                    for u, pc in act_with_period[:group_cfg.rand]:
                         pct = (pc/tm*100) if tm>0 else 0
-                        tu.append({"nickname":u.nickname,"message_count":pc,"title":u.llm_title or u.display_title or "","title_color":u.llm_title_color or u.display_title_color or "","last_date":u.last_date or "","percentage":round(pct,1)})
+                        is_blk = (
+                            group_cfg.is_user_title_blocked(u.user_id, gid)
+                            if hasattr(group_cfg, "is_user_title_blocked")
+                            else False
+                        )
+                        tu.append({
+                            "nickname": u.nickname,
+                            "message_count": pc,
+                            "title": "" if is_blk else (u.llm_title or u.display_title or ""),
+                            "title_color": "" if is_blk else (u.llm_title_color or u.display_title_color or ""),
+                            "last_date": u.last_date or "",
+                            "percentage": round(pct, 1),
+                        })
                 else:
                     act.sort(key=lambda x:x.message_count,reverse=True)
                     tm = sum(u.message_count for u in act)
                     tu = []
-                    for u in act[:self.plugin_config.rand]:
+                    for u in act[:group_cfg.rand]:
                         pct = (u.message_count/tm*100) if tm>0 else 0
-                        tu.append({"nickname":u.nickname,"message_count":u.message_count,"title":u.llm_title or u.display_title or "","title_color":u.llm_title_color or u.display_title_color or "","last_date":u.last_date or "","percentage":round(pct,1)})
+                        is_blk = (
+                            group_cfg.is_user_title_blocked(u.user_id, gid)
+                            if hasattr(group_cfg, "is_user_title_blocked")
+                            else False
+                        )
+                        tu.append({
+                            "nickname": u.nickname,
+                            "message_count": u.message_count,
+                            "title": "" if is_blk else (u.llm_title or u.display_title or ""),
+                            "title_color": "" if is_blk else (u.llm_title_color or u.display_title_color or ""),
+                            "last_date": u.last_date or "",
+                            "percentage": round(pct, 1),
+                        })
 
                 fp2 = self.data_manager.group_store._get_group_file_path(gid)
                 fs2 = ""
