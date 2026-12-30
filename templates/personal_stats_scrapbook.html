@@ -7,12 +7,10 @@
     body { padding: 14px 10px 18px; }
     #inspect-root { position: relative; }
     .book-shell {
+        --stack-depth: 10px;
+        --cover-lip: 4px;
         margin-left: 12px;
-        padding-right: 15px;
-        padding-bottom: 17px;
     }
-    .page-stack-right { width: 12px; right: 4px; bottom: 14px; }
-    .page-stack-bottom { height: 13px; bottom: 4px; right: 5px; }
     .notebook {
         background-image:
             linear-gradient(90deg, var(--gutter-shade) 0px, transparent 32px),
@@ -127,6 +125,7 @@
             <div class="sticker-layer" aria-hidden="true">
                 {% for st in data.bg_stickers[:3] %}
                 <div class="sticker-scrap" style="{{ st.pos_style }} --st-size:{{ st.size }}px; transform: rotate({{ st.rotate }}deg);">
+                    <span class="washi-tape"></span>
                     <img class="cut-{{ st.cut_shape | default('trapezoid-a') }}" src="{{ st.data_uri }}" alt="">
                 </div>
                 {% endfor %}

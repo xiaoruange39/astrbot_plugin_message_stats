@@ -155,6 +155,13 @@ HELP_SECTIONS: List[Dict[str, Any]] = [
                 "admin": True,
             },
             {
+                "cmd": "设置发言榜头衔名额",
+                "args": "[前N名/0/跟随全局]",
+                "desc": "设置仅排行榜前 N 名生成/刷新与下发头衔",
+                "alias": "设置头衔名额 / 设置头衔前几名",
+                "admin": True,
+            },
+            {
                 "cmd": "备份群头衔",
                 "desc": "备份本群所有成员当前的原始 QQ 群专属头衔",
                 "alias": "备份专属头衔",

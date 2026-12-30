@@ -19,8 +19,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import unicodedata
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
@@ -34,6 +36,63 @@ AIOCQHTTP_PLATFORM_NAME = "aiocqhttp"
 # QQ 群专属头衔长度上限：最多 6 个汉字（等价 12 半角宽度单位，UTF-8 编码不超过 18 字节）
 MAX_QQ_TITLE_WIDTH_UNITS = 12
 MAX_QQ_TITLE_UTF8_BYTES = 18
+
+# 默认下发/恢复间隔（秒）：适当放慢并叠加随机抖动，降低批量写操作触发 QQ 风控的概率
+DEFAULT_QQ_TITLE_DELAY_SECONDS = 3.0
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+
+# 触发风控熔断的常见错误关键词（一旦命中立即中止本批次剩余写请求）
+_RISK_CONTROL_KEYWORDS = (
+    "风控",
+    "频繁",
+    "过于频繁",
+    "冻结",
+    "受限",
+    "限制",
+    "封禁",
+    "spam",
+    "rate limit",
+    "too fast",
+    "too many",
+    "retcode=45",
+    "retcode: 45",
+    "retcode=10003",
+)
+
+# 按事件循环隔离的全局串行写锁，确保多群同时定时推送时不会并发高频调用 QQ 群头衔写接口
+_LOOP_WRITE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_qq_title_write_lock() -> asyncio.Lock:
+    """获取绑定到当前事件循环的全局串行写锁。"""
+    loop = asyncio.get_running_loop()
+    lock = _LOOP_WRITE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_WRITE_LOCKS[loop] = lock
+    return lock
+
+
+def _is_qq_risk_control_error(exc: BaseException) -> bool:
+    """判断异常文本是否疑似命中 QQ/OneBot 频控或风控限制。"""
+    text = str(exc or "").lower()
+    if not text:
+        return False
+    return any(kw in text for kw in _RISK_CONTROL_KEYWORDS)
+
+
+async def _sleep_with_jitter(delay_seconds: float, jitter: bool = True) -> None:
+    """按安全间隔休眠；开启抖动时在 [0.85x, 1.35x] 区间随机浮动，模拟人工操作节奏。"""
+    if delay_seconds <= 0:
+        return
+    actual = (
+        random.uniform(delay_seconds * 0.85, delay_seconds * 1.35)
+        if jitter
+        else delay_seconds
+    )
+    await asyncio.sleep(actual)
 
 # 合法的 QQ 号 / QQ 群号数字长度范围（5~15 位正整数）
 _QQ_NUMERIC_ID_RE = re.compile(r"^[1-9]\d{4,14}$")
@@ -768,16 +827,21 @@ async def _ensure_targets_backed_up_before_sync(
     pending_items: List[Tuple[int, str]],
     backup_store: QQTitleBackupStore,
     extra_params: Dict[str, Any],
-) -> None:
-    """在下发新头衔前，确保所有尚未被插件接管的成员先完成原头衔缓存备份并落盘。"""
+) -> Dict[int, str]:
+    """在下发新头衔前，确保所有尚未被插件接管的成员先完成原头衔缓存备份并落盘。
+
+    Returns:
+        本次实时查询到的 ``{user_id: current_qq_title}`` 映射（用于跳过头衔已一致的成员，减少写请求）。
+    """
     await backup_store.ensure_loaded()
+    live_titles: Dict[int, str] = {}
     unmodified_uids = [
         target_uid
         for target_uid, _ in pending_items
         if not backup_store.is_plugin_modified(qq_group_id, target_uid)
     ]
     if not unmodified_uids:
-        return
+        return live_titles
 
     changed = False
     need_single_lookup = list(unmodified_uids)
@@ -804,6 +868,7 @@ async def _ensure_targets_backed_up_before_sync(
                         continue
                     seen_uids.add(uid_int)
                     orig_title = _extract_member_special_title(m)
+                    live_titles[uid_int] = orig_title
                     if backup_store.record_original_title(
                         qq_group_id,
                         str(uid_int),
@@ -828,6 +893,7 @@ async def _ensure_targets_backed_up_before_sync(
                 )
             )
             orig_title = _extract_member_special_title(member_info)
+            live_titles[target_uid] = orig_title
             if backup_store.record_original_title(
                 qq_group_id,
                 str(target_uid),
@@ -840,6 +906,7 @@ async def _ensure_targets_backed_up_before_sync(
 
     if changed:
         await backup_store.save()
+    return live_titles
 
 
 async def sync_qq_group_special_titles(
@@ -849,10 +916,12 @@ async def sync_qq_group_special_titles(
     unified_msg_origin: str = "",
     event: Any = None,
     blocked_users: Optional[Iterable[Any]] = None,
-    delay_seconds: float = 0.2,
+    delay_seconds: float = DEFAULT_QQ_TITLE_DELAY_SECONDS,
     backup_store: Optional[QQTitleBackupStore] = None,
+    jitter: bool = True,
+    max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
 ) -> int:
-    """将新生成的头衔同步下发为 QQ 群成员专属头衔（下发前自动备份原有头衔）。
+    """将新生成的头衔同步下发为 QQ 群成员专属头衔（含防风控限速、随机抖动、去重跳过、串行锁与熔断保护）。
 
     仅在 OneBot v11（`aiocqhttp`）平台且机器人在该群的身份为 **群主（owner）** 时执行下发；
     任何异常均在内部捕获并记录日志，不会中断排行榜生成与推送主流程。
@@ -887,75 +956,119 @@ async def sync_qq_group_special_titles(
     if not pending_items:
         return 0
 
-    owner_client, bot_uid, owner_extra_params, last_seen_role = await _find_owner_onebot_client(
-        context=context,
-        qq_group_id=qq_group_id,
-        unified_msg_origin=effective_umo,
-        event=event,
-    )
-    if owner_client is None:
-        if last_seen_role == "no_client":
-            logger.debug(f"群 {qq_group_id} 未匹配到 aiocqhttp(OneBot v11) 平台客户端，跳过专属头衔下发")
-        elif last_seen_role:
-            logger.warning(
-                f"群 {qq_group_id} 中机器人身份为 '{last_seen_role}'（仅 QQ 群主可设置专属头衔），"
-                f"已跳过本次 {len(pending_items)} 人的群头衔同步"
-            )
-        else:
-            logger.warning(
-                f"群 {qq_group_id} 未能确认机器人具有 QQ 群主权限，已跳过本次 {len(pending_items)} 人的群头衔同步"
-            )
-        return 0
-
-    # 下发前先缓存备份原头衔，确保后续关闭或拉黑可无损恢复
-    if backup_store is not None:
-        await _ensure_targets_backed_up_before_sync(
-            owner_client=owner_client,
+    async with _get_qq_title_write_lock():
+        owner_client, bot_uid, owner_extra_params, last_seen_role = await _find_owner_onebot_client(
+            context=context,
             qq_group_id=qq_group_id,
-            bot_uid=bot_uid,
-            pending_items=pending_items,
-            backup_store=backup_store,
-            extra_params=owner_extra_params,
+            unified_msg_origin=effective_umo,
+            event=event,
         )
+        if owner_client is None:
+            if last_seen_role == "no_client":
+                logger.debug(f"群 {qq_group_id} 未匹配到 aiocqhttp(OneBot v11) 平台客户端，跳过专属头衔下发")
+            elif last_seen_role:
+                logger.warning(
+                    f"群 {qq_group_id} 中机器人身份为 '{last_seen_role}'（仅 QQ 群主可设置专属头衔），"
+                    f"已跳过本次 {len(pending_items)} 人的群头衔同步"
+                )
+            else:
+                logger.warning(
+                    f"群 {qq_group_id} 未能确认机器人具有 QQ 群主权限，已跳过本次 {len(pending_items)} 人的群头衔同步"
+                )
+            return 0
 
-    success_count = 0
-    fail_count = 0
-    total = len(pending_items)
-
-    for idx, (target_uid, special_title) in enumerate(pending_items):
-        try:
-            await _call_onebot_action(
-                owner_client,
-                "set_group_special_title",
-                group_id=qq_group_id,
-                user_id=target_uid,
-                special_title=special_title,
-                duration=-1,
-                **owner_extra_params,
+        # 下发前先缓存备份原头衔，确保后续关闭或拉黑可无损恢复，同时拿回实时头衔用于去重跳过
+        live_titles: Dict[int, str] = {}
+        if backup_store is not None:
+            live_titles = await _ensure_targets_backed_up_before_sync(
+                owner_client=owner_client,
+                qq_group_id=qq_group_id,
+                bot_uid=bot_uid,
+                pending_items=pending_items,
+                backup_store=backup_store,
+                extra_params=owner_extra_params,
             )
-            success_count += 1
-            if backup_store is not None:
-                backup_store.mark_plugin_synced(qq_group_id, str(target_uid), special_title)
-        except Exception as e:
-            fail_count += 1
-            logger.warning(
-                f"为群 {qq_group_id} 成员 {target_uid} 下发专属头衔「{special_title}」失败: {e}"
-            )
 
-        if delay_seconds > 0 and idx + 1 < total:
-            await asyncio.sleep(delay_seconds)
+        # 过滤掉当前 QQ 群内头衔已经完全一致的成员，避免无意义的重复写接口请求
+        filtered_items: List[Tuple[int, str]] = []
+        skipped_same = 0
+        for target_uid, special_title in pending_items:
+            current_live = live_titles.get(target_uid)
+            if current_live is None and backup_store is not None:
+                entry = backup_store._get_user_entry(qq_group_id, str(target_uid))
+                if isinstance(entry, dict) and entry.get("plugin_modified"):
+                    current_live = str(entry.get("last_synced_title", "") or "").strip()
+            if current_live is not None and current_live == special_title:
+                skipped_same += 1
+                continue
+            filtered_items.append((target_uid, special_title))
 
-    if backup_store is not None and success_count > 0:
-        await backup_store.save()
+        if not filtered_items:
+            if skipped_same > 0:
+                logger.info(
+                    f"QQ 群 {qq_group_id} {skipped_same} 名成员的群专属头衔已与目标一致，无需重复调用下发接口"
+                )
+            return 0
 
-    if fail_count:
+        success_count = 0
+        fail_count = 0
+        consecutive_failures = 0
+        aborted_by_guard = False
+        total = len(filtered_items)
+        safe_delay = max(0.0, float(delay_seconds or 0.0))
+
+        for idx, (target_uid, special_title) in enumerate(filtered_items):
+            try:
+                await _call_onebot_action(
+                    owner_client,
+                    "set_group_special_title",
+                    group_id=qq_group_id,
+                    user_id=target_uid,
+                    special_title=special_title,
+                    duration=-1,
+                    **owner_extra_params,
+                )
+                success_count += 1
+                consecutive_failures = 0
+                if backup_store is not None:
+                    backup_store.mark_plugin_synced(qq_group_id, str(target_uid), special_title)
+            except Exception as e:
+                fail_count += 1
+                consecutive_failures += 1
+                logger.warning(
+                    f"为群 {qq_group_id} 成员 {target_uid} 下发专属头衔「{special_title}」失败: {e}"
+                )
+                if _is_qq_risk_control_error(e) or (
+                    max_consecutive_failures > 0
+                    and consecutive_failures >= max_consecutive_failures
+                ):
+                    aborted_by_guard = True
+                    remaining = total - idx - 1
+                    logger.warning(
+                        f"🛡️ 触发 QQ 头衔下发风控/连续失败熔断保护（连续失败 {consecutive_failures} 次），"
+                        f"已中止群 {qq_group_id} 剩余 {remaining} 人的头衔下发以保护账号安全"
+                    )
+                    break
+
+            if safe_delay > 0 and idx + 1 < total:
+                await _sleep_with_jitter(safe_delay, jitter=jitter)
+
+        if backup_store is not None and success_count > 0:
+            await backup_store.save()
+
+        extra_notes = []
+        if skipped_same:
+            extra_notes.append(f"跳过已一致 {skipped_same} 人")
+        if fail_count:
+            extra_notes.append(f"失败 {fail_count} 人")
+        if aborted_by_guard:
+            extra_notes.append("已触发熔断中止")
+        note_suffix = f"（{'，'.join(extra_notes)}）" if extra_notes else ""
         logger.info(
-            f"✅ QQ 群 {qq_group_id} 专属头衔同步完成: 成功 {success_count}/{total} 人（失败 {fail_count} 人）"
+            f"✅ QQ 群 {qq_group_id} 专属头衔同步完成: 成功 {success_count}/{total} 人{note_suffix}"
         )
-    else:
-        logger.info(f"✅ QQ 群 {qq_group_id} 专属头衔同步完成: 成功 {success_count}/{total} 人")
 
-    return success_count
+        return success_count
 
 
 async def restore_qq_group_special_titles(
@@ -966,7 +1079,9 @@ async def restore_qq_group_special_titles(
     unified_msg_origin: str = "",
     group_umo_map: Optional[Dict[str, str]] = None,
     event: Any = None,
-    delay_seconds: float = 0.2,
+    delay_seconds: float = DEFAULT_QQ_TITLE_DELAY_SECONDS,
+    jitter: bool = True,
+    max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
 ) -> int:
     """将插件曾修改过的 QQ 群成员专属头衔恢复为备份的原头衔（原无头衔则清空还原）。
 
@@ -978,7 +1093,9 @@ async def restore_qq_group_special_titles(
         unified_msg_origin: 当前会话标识。
         group_umo_map: 群号到 ``unified_msg_origin`` 的映射字典。
         event: 可选消息事件对象。
-        delay_seconds: 批量恢复间隔秒数。
+        delay_seconds: 批量恢复间隔秒数（默认 3 秒，带随机抖动防风控）。
+        jitter: 是否启用随机抖动。
+        max_consecutive_failures: 连续失败熔断阈值。
 
     Returns:
         成功恢复原头衔的成员总人数。
@@ -996,66 +1113,80 @@ async def restore_qq_group_special_titles(
         return 0
 
     restored_total = 0
-    for gid_raw in target_groups:
-        qq_group_id = _extract_qq_group_id(gid_raw)
-        if qq_group_id is None:
-            continue
-        modified_entries = backup_store.get_modified_users_in_group(
-            qq_group_id, only_user_ids=user_ids
-        )
-        if not modified_entries:
-            continue
+    safe_delay = max(0.0, float(delay_seconds or 0.0))
 
-        eff_umo = str(unified_msg_origin or "").strip()
-        if not eff_umo and group_umo_map:
-            eff_umo = str(group_umo_map.get(str(qq_group_id), "") or "").strip()
-
-        owner_client, _, owner_extra_params, last_role = await _find_owner_onebot_client(
-            context=context,
-            qq_group_id=qq_group_id,
-            unified_msg_origin=eff_umo,
-            event=event,
-        )
-        if owner_client is None:
-            logger.warning(
-                f"群 {qq_group_id} 无法恢复原始专属头衔（机器人当前状态: {last_role or '非群主/离线'}）"
-            )
-            continue
-
-        total_in_group = len(modified_entries)
-        group_restored = 0
-        for idx, (uid_str, orig_title, _) in enumerate(modified_entries):
-            if not _is_valid_qq_id(uid_str):
+    async with _get_qq_title_write_lock():
+        for gid_raw in target_groups:
+            qq_group_id = _extract_qq_group_id(gid_raw)
+            if qq_group_id is None:
                 continue
-            # 原有专属头衔为空字符串时传 ""（OneBot 标准：删除插件之前赋予的专属头衔，恢复无头衔状态）
-            restore_title = normalize_qq_special_title(orig_title) if orig_title else ""
-            try:
-                await _call_onebot_action(
-                    owner_client,
-                    "set_group_special_title",
-                    group_id=qq_group_id,
-                    user_id=int(uid_str),
-                    special_title=restore_title,
-                    duration=-1,
-                    **owner_extra_params,
-                )
-                backup_store.mark_restored(qq_group_id, uid_str)
-                group_restored += 1
-                restored_total += 1
-            except Exception as e:
-                logger.warning(
-                    f"恢复群 {qq_group_id} 成员 {uid_str} 原头衔「{restore_title}」失败: {e}"
-                )
-
-            if delay_seconds > 0 and idx + 1 < total_in_group:
-                await asyncio.sleep(delay_seconds)
-
-        if group_restored > 0:
-            logger.info(
-                f"✅ QQ 群 {qq_group_id} 已恢复 {group_restored}/{total_in_group} 名成员的原始专属头衔"
+            modified_entries = backup_store.get_modified_users_in_group(
+                qq_group_id, only_user_ids=user_ids
             )
+            if not modified_entries:
+                continue
 
-    if restored_total > 0:
-        await backup_store.save()
+            eff_umo = str(unified_msg_origin or "").strip()
+            if not eff_umo and group_umo_map:
+                eff_umo = str(group_umo_map.get(str(qq_group_id), "") or "").strip()
+
+            owner_client, _, owner_extra_params, last_role = await _find_owner_onebot_client(
+                context=context,
+                qq_group_id=qq_group_id,
+                unified_msg_origin=eff_umo,
+                event=event,
+            )
+            if owner_client is None:
+                logger.warning(
+                    f"群 {qq_group_id} 无法恢复原始专属头衔（机器人当前状态: {last_role or '非群主/离线'}）"
+                )
+                continue
+
+            total_in_group = len(modified_entries)
+            group_restored = 0
+            consecutive_failures = 0
+            for idx, (uid_str, orig_title, _) in enumerate(modified_entries):
+                if not _is_valid_qq_id(uid_str):
+                    continue
+                # 原有专属头衔为空字符串时传 ""（OneBot 标准：删除插件之前赋予的专属头衔，恢复无头衔状态）
+                restore_title = normalize_qq_special_title(orig_title) if orig_title else ""
+                try:
+                    await _call_onebot_action(
+                        owner_client,
+                        "set_group_special_title",
+                        group_id=qq_group_id,
+                        user_id=int(uid_str),
+                        special_title=restore_title,
+                        duration=-1,
+                        **owner_extra_params,
+                    )
+                    backup_store.mark_restored(qq_group_id, uid_str)
+                    group_restored += 1
+                    restored_total += 1
+                    consecutive_failures = 0
+                except Exception as e:
+                    consecutive_failures += 1
+                    logger.warning(
+                        f"恢复群 {qq_group_id} 成员 {uid_str} 原头衔「{restore_title}」失败: {e}"
+                    )
+                    if _is_qq_risk_control_error(e) or (
+                        max_consecutive_failures > 0
+                        and consecutive_failures >= max_consecutive_failures
+                    ):
+                        logger.warning(
+                            f"🛡️ 恢复群 {qq_group_id} 头衔时触发风控/连续失败熔断保护，已暂停剩余成员恢复"
+                        )
+                        break
+
+                if safe_delay > 0 and idx + 1 < total_in_group:
+                    await _sleep_with_jitter(safe_delay, jitter=jitter)
+
+            if group_restored > 0:
+                logger.info(
+                    f"✅ QQ 群 {qq_group_id} 已恢复 {group_restored}/{total_in_group} 名成员的原始专属头衔"
+                )
+
+        if restored_total > 0:
+            await backup_store.save()
 
     return restored_total

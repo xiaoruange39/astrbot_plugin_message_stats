@@ -851,6 +851,256 @@ class QQTitleBackupRestoreAndBlacklistTests(unittest.TestCase):
 
             asyncio.run(_scenario())
 
+    def test_schema_and_i18n_contain_top_n_and_interval(self):
+        schema_path = REPO_ROOT / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+        self.assertIn("llm_title_top_n", schema)
+        self.assertEqual(schema["llm_title_top_n"]["default"], 0)
+        self.assertIn("llm_sync_qq_title_interval", schema)
+        self.assertEqual(schema["llm_sync_qq_title_interval"]["default"], 3)
+
+        for tmpl_key in ("rank_push", "all_groups_rule", "group_override"):
+            tmpl_items = schema["timer_tasks"]["templates"][tmpl_key]["items"]
+            self.assertIn("llm_title_top_n", tmpl_items)
+            self.assertEqual(tmpl_items["llm_title_top_n"]["default"], 0)
+
+        for locale in ("zh-CN.json", "en-US.json", "ru-RU.json"):
+            i18n_path = REPO_ROOT / ".astrbot-plugin" / "i18n" / locale
+            data = json.loads(i18n_path.read_text(encoding="utf-8-sig"))
+            for key in ("llm_title_top_n", "llm_sync_qq_title_interval"):
+                self.assertIn(key, data["config"])
+                self.assertTrue(data["config"][key]["description"])
+                self.assertTrue(data["config"][key]["hint"])
+
+    def test_top_n_config_override_and_timer_push_only_refreshes_top_n(self):
+        cfg = models.PluginConfig.from_dict(
+            {
+                "llm_title_top_n": 10,
+                "llm_sync_qq_title_interval": 5,
+                "timer_tasks": [
+                    {
+                        "__template_key": "group_override",
+                        "enabled": True,
+                        "target_groups": ["1081839722"],
+                        "push_enabled": False,
+                        "llm_title_top_n": 2,
+                    }
+                ],
+            }
+        )
+        self.assertEqual(cfg.llm_title_top_n, 10)
+        self.assertEqual(cfg.llm_sync_qq_title_interval, 5)
+        self.assertEqual(cfg.resolve_for_group("1081839722").llm_title_top_n, 2)
+        self.assertEqual(cfg.resolve_for_group("999999999").llm_title_top_n, 10)
+
+        # 验证定时推送严格按排名仅对前 N 名生成/刷新头衔并下发 QQ 专属头衔
+        pkg_root_name = "astrbot_plugin_message_stats_testpkg"
+        if pkg_root_name not in sys.modules:
+            pkg = ModuleType(pkg_root_name)
+            pkg.__path__ = [str(REPO_ROOT)]
+            sys.modules[pkg_root_name] = pkg
+            utils_pkg = ModuleType(f"{pkg_root_name}.utils")
+            utils_pkg.__path__ = [str(UTILS_DIR)]
+            sys.modules[f"{pkg_root_name}.utils"] = utils_pkg
+
+        def _import_sub(mod_name):
+            full = f"{pkg_root_name}.utils.{mod_name}"
+            if full in sys.modules:
+                return sys.modules[full]
+            spec = importlib.util.spec_from_file_location(
+                full, UTILS_DIR / f"{mod_name}.py"
+            )
+            mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            sys.modules[full] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        dm_mod = _import_sub("data_manager")
+        tm_mod = _import_sub("timer_manager")
+        models_mod = _import_sub("models")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            async def _scenario():
+                dm = dm_mod.DataManager(tmpdir)
+                await dm.initialize()
+                today = models_mod.MessageDate.from_date(date.today())
+
+                specs = [
+                    ("100001", "第四名", 5),
+                    ("100002", "第一名", 50),
+                    ("100003", "第三名", 15),
+                    ("100004", "第二名", 30),
+                ]
+                users = []
+                for uid, name, cnt in specs:
+                    u = models_mod.UserData(user_id=uid, nickname=name)
+                    for _ in range(cnt):
+                        u.add_message(today)
+                    users.append(u)
+                await dm.save_group_data("1081839722", users)
+
+                fake_img = Path(tmpdir) / "rank.png"
+                fake_img.write_bytes(b"PNG")
+                captured_users = []
+
+                async def _fake_gen_img(users_arg, *args, **kwargs):
+                    captured_users.extend(str(u.user_id) for u in users_arg)
+                    return str(fake_img)
+
+                client = _FakeOneBotClient(bot_qq=999999, role_by_group={1081839722: "owner"})
+                context = _make_context([_make_adapter("aiocqhttp", "napcat_main", client)])
+                context.send_message = AsyncMock(return_value=True)
+                tm = tm_mod.TimerManager(
+                    dm,
+                    SimpleNamespace(generate_rank_image=_fake_gen_img),
+                    context=context,
+                    group_unified_msg_origins={"1081839722": "napcat_main:GroupMessage:1081839722"},
+                )
+                try:
+                    push_cfg = models_mod.PluginConfig.from_dict(
+                        {
+                            "rand": 10,
+                            "llm_enabled": True,
+                            "llm_title_top_n": 2,
+                            "llm_sync_qq_title": True,
+                            "llm_sync_qq_title_interval": 0,
+                            "timer_rank_type": "daily",
+                        }
+                    )
+                    llm_called_uids = []
+
+                    async def _fake_analyze(self_analyzer, targets, *args, **kwargs):
+                        llm_called_uids.extend(str(u.user_id) for u in targets)
+                        return (
+                            {str(u.user_id): {"title": f"头衔{u.nickname}", "color": "#2563EB"} for u in targets},
+                            {"total_tokens": 10},
+                        )
+
+                    with patch.object(tm_mod.LLMAnalyzer, "analyze_users", new=_fake_analyze):
+                        ok = await tm._push_to_group("1081839722", push_cfg, "daily")
+
+                    self.assertTrue(ok)
+                    # 1) 排行榜依然展示全部 4 人（按发言数降序）
+                    self.assertEqual(captured_users, ["100002", "100004", "100003", "100001"])
+                    # 2) 仅前 2 名（第一名 100002、第二名 100004）触发 LLM 刷新与 QQ 群头衔下发
+                    self.assertEqual(llm_called_uids, ["100002", "100004"])
+                    synced_uids = [
+                        p["user_id"] for act, p in client.calls if act == "set_group_special_title"
+                    ]
+                    self.assertEqual(synced_uids, [100002, 100004])
+                finally:
+                    await tm.stop_timer()
+                    await dm.flush_all()
+
+            asyncio.run(_scenario())
+
+    def test_anti_risk_diff_skip_jitter_and_circuit_breaker(self):
+        gid = 1081839722
+        # 1) 验证相同头衔自动跳过 + 随机抖动限速
+        client = _FakeOneBotClient(
+            bot_qq=999999,
+            role_by_group={gid: "owner"},
+            initial_titles={
+                (gid, 300001): "首席摸鱼官",  # 与目标头衔完全一致，应跳过不发写请求
+                (gid, 300002): "",
+                (gid, 300003): "旧头衔",
+            },
+        )
+        context = _make_context([_make_adapter("aiocqhttp", "napcat_main", client)])
+        sleep_calls = []
+
+        async def _record_sleep(sec):
+            sleep_calls.append(sec)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = qq_title_helper.QQTitleBackupStore(Path(tmpdir) / "qq_title_backups.json")
+            with patch.object(qq_title_helper.asyncio, "sleep", new=_record_sleep):
+                synced = asyncio.run(
+                    qq_title_helper.sync_qq_group_special_titles(
+                        context=context,
+                        group_id=str(gid),
+                        titles={
+                            "300001": {"title": "首席摸鱼官"},
+                            "300002": {"title": "斗图战神"},
+                            "300003": {"title": "新头衔"},
+                        },
+                        backup_store=store,
+                        delay_seconds=3.0,
+                        jitter=True,
+                    )
+                )
+            self.assertEqual(synced, 2)
+            set_uids = [p["user_id"] for act, p in client.calls if act == "set_group_special_title"]
+            self.assertEqual(set_uids, [300002, 300003])
+            # 2 个需要更新的成员之间休眠 1 次，且在 [3.0*0.85, 3.0*1.35] 抖动区间内
+            self.assertEqual(len(sleep_calls), 1)
+            self.assertGreaterEqual(sleep_calls[0], 3.0 * 0.85)
+            self.assertLessEqual(sleep_calls[0], 3.0 * 1.35)
+
+        # 2) 验证命中风控关键词立即熔断中止剩余请求
+        risk_calls = []
+
+        async def _risk_call_action(action, **params):
+            risk_calls.append((action, params))
+            if action == "get_login_info":
+                return {"user_id": 999999}
+            if action == "get_group_member_info":
+                return {"group_id": gid, "user_id": params["user_id"], "role": "owner", "title": ""}
+            if action == "set_group_special_title":
+                raise RuntimeError("ActionFailed: 操作过于频繁，疑似触发风控")
+            return {}
+
+        risk_client = SimpleNamespace(api=SimpleNamespace(call_action=_risk_call_action))
+        risk_ctx = _make_context([_make_adapter("aiocqhttp", "napcat_main", risk_client)])
+        synced_risk = asyncio.run(
+            qq_title_helper.sync_qq_group_special_titles(
+                context=risk_ctx,
+                group_id=str(gid),
+                titles={
+                    "400001": {"title": "甲"},
+                    "400002": {"title": "乙"},
+                    "400003": {"title": "丙"},
+                    "400004": {"title": "丁"},
+                },
+                delay_seconds=0,
+            )
+        )
+        self.assertEqual(synced_risk, 0)
+        attempted_risk_uids = [
+            p["user_id"] for act, p in risk_calls if act == "set_group_special_title"
+        ]
+        # 第 1 个命中风控词后立即熔断，绝不继续请求后 3 人
+        self.assertEqual(attempted_risk_uids, [400001])
+
+        # 3) 验证连续失败达到 3 次自动熔断中止剩余请求
+        fail_client = _FakeOneBotClient(
+            bot_qq=999999,
+            role_by_group={gid: "owner"},
+            fail_users={500001, 500002, 500003, 500004, 500005},
+        )
+        fail_ctx = _make_context([_make_adapter("aiocqhttp", "napcat_main", fail_client)])
+        synced_fail = asyncio.run(
+            qq_title_helper.sync_qq_group_special_titles(
+                context=fail_ctx,
+                group_id=str(gid),
+                titles={
+                    "500001": {"title": "一"},
+                    "500002": {"title": "二"},
+                    "500003": {"title": "三"},
+                    "500004": {"title": "四"},
+                    "500005": {"title": "五"},
+                },
+                delay_seconds=0,
+                max_consecutive_failures=3,
+            )
+        )
+        self.assertEqual(synced_fail, 0)
+        attempted_fail_uids = [
+            p["user_id"] for act, p in fail_client.calls if act == "set_group_special_title"
+        ]
+        self.assertEqual(attempted_fail_uids, [500001, 500002, 500003])
+
 
 if __name__ == "__main__":
     unittest.main()

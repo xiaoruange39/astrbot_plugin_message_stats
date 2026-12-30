@@ -121,6 +121,10 @@
       "description": "Title auto-refresh cycle",
       "hint": "Control when titles are refreshed: Daily, Weekly (every Monday), Monthly (1st of month), or By Message Increment only."
     },
+    "llm_title_top_n": {
+      "description": "Only refresh titles for Top N members (0 = all displayed)",
+      "hint": "Limit LLM title generation/refresh and QQ group special title sync to the Top N ranked members (0 = follow leaderboard display count rand). Can be overridden per group."
+    },
     "llm_cache_message_content": {
       "description": "Cache message text for title generation",
       "hint": "When enabled, caches recent sanitized plain-text messages per member in a bounded ring buffer so LLM generates titles based on actual chat topics and catchphrases."
@@ -135,7 +139,11 @@
     },
     "llm_sync_qq_title": {
       "description": "Sync titles to QQ group special titles",
-      "hint": "When enabled, newly generated LLM titles are also assigned to group members as real QQ group special titles via OneBot v11 (aiocqhttp, e.g. NapCat/Lagrange) when the bot is the QQ group owner. Original QQ special titles are automatically backed up beforehand and restored when this toggle is turned off."
+      "hint": "When enabled, newly generated LLM titles are also assigned to group members as real QQ group special titles via OneBot v11 (aiocqhttp) when the bot is the QQ group owner. Includes automatic backup & restore, anti-risk-control throttling with jitter, deduplication, and circuit breaker."
+    },
+    "llm_sync_qq_title_interval": {
+      "description": "QQ special title sync/restore interval (seconds, anti-risk)",
+      "hint": "Base delay in seconds between each QQ special title write call (randomized 0.85x-1.35x jitter, default 3s), globally serialized across groups and executed without blocking image delivery."
     },
     "llm_title_blocked_users": {
       "description": "Title generation blacklist (opt-out from LLM titles)",
