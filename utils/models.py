@@ -745,7 +745,7 @@ class PluginConfig:
         >>> config.detailed_logging_enabled = False  # 隐藏详细日志
     """
     def __init__(self):
-        self.theme = "default"  # 默认使用手绘卡通浅色
+        self.theme = "default"  # 默认使用经典默认模板
         self.font_path = ""  # 自定义图片字体路径
         self.auto_theme_switch = False  # 是否根据时间自动切换主题
         self.theme_switch_times = {"light": "06:00", "dark": "18:00"}  # 浅色/深色主题切换时间

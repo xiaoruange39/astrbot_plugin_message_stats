@@ -2,7 +2,7 @@
 {% block title %}{{ title }}{% endblock %}
 {% block styles %}
     .container {
-        max-width: 820px;
+        max-width: 890px;
         margin: 0 auto;
         padding: 0;
     }
@@ -118,9 +118,9 @@
     .cli-thead,
     .cli-row {
         display: grid;
-        grid-template-columns: 50px 32px minmax(0, 1fr) 196px 76px 150px;
+        grid-template-columns: 46px 32px minmax(0, 1fr) 244px 56px 140px;
         align-items: center;
-        column-gap: 10px;
+        column-gap: 9px;
         padding: 0 16px;
     }
     .cli-thead {
@@ -387,7 +387,16 @@
                         <span class="t-date">{{ item.last_date }}</span>
                         {% if item.trend_label %}
                         <span class="t-sep">│</span>
-                        <span class="t-delta clip{% if item.trend_type == 'up' %} d-up{% elif item.trend_type == 'down' %} d-down{% elif item.trend_type == 'new' %} d-new{% endif %}">{{ item.trend_label | replace('相比昨天', '') | replace('近期趋势：', '趋势:') }}</span>
+                        {% set delta_text = item.trend_label
+                            | replace('相比上一周期', '')
+                            | replace('相比昨天', '')
+                            | replace('相比前天', '')
+                            | replace('相比上周', '')
+                            | replace('相比上月', '')
+                            | replace('相比去年', '')
+                            | replace('相比前年', '')
+                            | replace('近期趋势：', '趋势:') %}
+                        <span class="t-delta clip{% if item.trend_type == 'up' %} d-up{% elif item.trend_type == 'down' %} d-down{% elif item.trend_type == 'new' %} d-new{% endif %}">{{ delta_text }}</span>
                         {% endif %}
                     </div>
 
