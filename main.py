@@ -66,7 +66,7 @@ def _install_feature_methods(*feature_classes):
     return decorator
 
 
-@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.3.1")
+@register("astrbot_plugin_message_stats", "xiaoruange39", "群发言统计插件", "2.3.2")
 @_install_feature_methods(WebPanelMixin, StatsMixin, RankingMixin, HelpMixin)
 class MessageStatsPlugin(Star):
     """群发言统计插件
@@ -1271,7 +1271,7 @@ class MessageStatsPlugin(Star):
             yield event.plain_result("设置失败,请稍后重试")
 
     _THEME_LABELS = {
-        "default": "手绘卡通（默认浅色）",
+        "default": "默认模板（经典浅色）",
         "cartoon_light": "手绘卡通（浅色）",
         "cartoon_dark": "手绘卡通（深色）",
         "liquid_glass": "液态玻璃（浅色）",
@@ -1287,6 +1287,9 @@ class MessageStatsPlugin(Star):
     _THEME_INPUT_ALIASES = {
         "default": "default",
         "默认": "default",
+        "默认模板": "default",
+        "经典": "default",
+        "经典默认": "default",
         "cartoon": "cartoon_light",
         "cartoon_light": "cartoon_light",
         "卡通": "cartoon_light",
@@ -1369,6 +1372,7 @@ class MessageStatsPlugin(Star):
                     f"• 全局默认主题：{global_label}\n"
                     f"━━━━━━━━━━━━━━\n"
                     f"可选主题：\n"
+                    f"• 默认模板（default）\n"
                     f"• 手记（scrapbook）/ 手记深色（scrapbook_dark）\n"
                     f"• 极客（geek）/ 极客浅色（geek_light）\n"
                     f"• 晴雪（snow）/ 雪夜（snow_dark）\n"
@@ -1407,7 +1411,7 @@ class MessageStatsPlugin(Star):
             if not target_theme:
                 yield event.plain_result(
                     "❌ 未识别该主题！\n"
-                    "可用名称：手记（scrapbook）、手记深色（scrapbook_dark）、极客（geek）、极客浅色（geek_light）、"
+                    "可用名称：默认模板（default）、手记（scrapbook）、手记深色（scrapbook_dark）、极客（geek）、极客浅色（geek_light）、"
                     "晴雪（snow）、雪夜（snow_dark）、液态玻璃（liquid_glass）、卡通（cartoon_light）\n"
                     "（或填 跟随全局 / 全局 <主题名>）"
                 )

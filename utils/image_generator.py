@@ -249,7 +249,7 @@ class ImageGenerator:
             unified_msg_origin=unified_msg_origin,
         )
         template_map = {
-            'default': 'rank_template_cartoon_light.html',
+            'default': 'rank_template.html',
             'cartoon_light': 'rank_template_cartoon_light.html',
             'cartoon_dark': 'rank_template_cartoon_dark.html',
             'liquid_glass': 'rank_template_liquid_glass.html',
@@ -317,7 +317,7 @@ class ImageGenerator:
             light_theme = {dark: light for light, dark in theme_pairs.items()}.get(base_theme, base_theme)
             if light_minutes <= current_minutes < dark_minutes:
                 return light_theme
-            return theme_pairs.get(light_theme, 'cartoon_dark')
+            return theme_pairs.get(light_theme, 'liquid_glass_dark')
         except (ValueError, AttributeError, KeyError, TypeError) as e:
             self.logger.warning(f"自动主题切换时间解析失败，使用默认主题: {e}")
             return base_theme

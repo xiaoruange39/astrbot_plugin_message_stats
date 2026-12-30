@@ -263,7 +263,7 @@ class StickerStatsAndThemesTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("SHARE_RATIO", rank_html)
             self.assertIn("Root &lt;0x01&gt;", rank_html)
             self.assertIn("架构主宰", rank_html)
-            self.assertIn("max-width: 820px", rank_html)
+            self.assertIn("max-width: 890px", rank_html)
             self.assertIn("msgstats", rank_html)
             self.assertIn("GeekChakraPetch", rank_html)
             self.assertIn("GeekGlowSansSC", rank_html)
@@ -283,8 +283,38 @@ class StickerStatsAndThemesTests(unittest.IsolatedAsyncioTestCase):
     def test_schema_includes_new_themes(self):
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         options = schema["theme"]["options"]
-        for expected in ("scrapbook", "scrapbook_dark", "geek", "geek_light"):
+        for expected in ("default", "scrapbook", "scrapbook_dark", "geek", "geek_light"):
             self.assertIn(expected, options)
+        self.assertEqual(schema["theme"]["default"], "default")
+        self.assertEqual(schema["theme"]["labels"][0], "默认模板（经典浅色）")
+
+    async def test_default_theme_uses_classic_rank_template(self):
+        users = [
+            images.UserData("301", "经典用户", 42, display_trend_label="相比上周增长42% · 名次上升3位", display_trend_type="up"),
+        ]
+        group = images.GroupInfo(group_id="10086", group_name="测试经典群")
+
+        self.config.auto_theme_switch = False
+        self.config.theme = "default"
+        _, template_path = self.generator._resolve_rank_template()
+        self.assertEqual(template_path.name, "rank_template.html")
+        html = await self.generator._generate_html(users, group, "总发言排行榜", "301")
+        self.assertIn('class="rank-card"', html)
+        self.assertIn("经典用户", html)
+
+        # 确认 cartoon_light 仍独立映射到卡通浅色模板
+        self.config.theme = "cartoon_light"
+        _, cartoon_path = self.generator._resolve_rank_template()
+        self.assertEqual(cartoon_path.name, "rank_template_cartoon_light.html")
+
+        # 确认 default 开启自动昼夜切换时：白天保持 default，夜晚切至 liquid_glass_dark
+        self.config.auto_theme_switch = True
+        self.config.theme = "default"
+        with patch.object(images, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 30, 10, 0)
+            self.assertEqual(self.generator._resolve_current_theme(), "default")
+            clock.now.return_value = datetime(2026, 12, 30, 22, 0)
+            self.assertEqual(self.generator._resolve_current_theme(), "liquid_glass_dark")
 
 
 if __name__ == "__main__":
